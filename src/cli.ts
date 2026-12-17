@@ -1,0 +1,87 @@
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { run } from './crew.ts';
+import { Store, redact } from './store.ts';
+import type { Command, Config, Kind } from './types.ts';
+
+const kinds: Kind[] = ['issue', 'sonar', 'dependency', 'flaky', 'incident', 'docs', 'pull-request', 'alert', 'config'];
+function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
+function checkCommand(value: unknown): asserts value is Command {
+  if (!object(value) || typeof value.file !== 'string' || !value.file.trim() || value.file.includes('\0') || !Array.isArray(value.args) || value.args.some(arg => typeof arg !== 'string' || arg.includes('\0')) || (value.timeoutMs !== undefined && (!Number.isSafeInteger(value.timeoutMs) || Number(value.timeoutMs) <= 0))) throw new Error('Invalid command; use an executable and argument array, never a shell string');
+}
+function within(parent: string, child: string): boolean {
+  const path = relative(parent, child);
+  return path === '' || (!path.startsWith(`..${sep}`) && path !== '..' && !isAbsolute(path));
+}
+async function canonical(path: string): Promise<string> {
+  try { return await realpath(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const parent = resolve(path, '..');
+    if (parent === path) throw error;
+    return resolve(await canonical(parent), relative(parent, path));
+  }
+}
+export async function loadConfig(file: string): Promise<Config> {
+  const configPath = await realpath(resolve(file));
+  const raw: unknown = JSON.parse(await readFile(configPath, 'utf8'));
+  if (!object(raw) || typeof raw.stateDir !== 'string' || !isAbsolute(raw.stateDir) || !Array.isArray(raw.repos) || !raw.repos.length) throw new Error('Config requires absolute stateDir and authorized repositories');
+  if (raw.publish !== undefined && typeof raw.publish !== 'boolean') throw new Error('publish must be explicitly boolean');
+  for (const key of ['intervalMs', 'concurrency'] as const) if (raw[key] !== undefined && (!Number.isSafeInteger(raw[key]) || Number(raw[key]) <= 0 || (key === 'concurrency' && Number(raw[key]) > 64))) throw new Error(`Invalid ${key}`);
+  if (raw.tirion !== undefined && (typeof raw.tirion !== 'string' || !raw.tirion.trim())) throw new Error('Invalid worker executable');
+  if (raw.scan !== undefined) checkCommand(raw.scan);
+  if (raw.sonarUrl !== undefined) {
+    if (typeof raw.sonarUrl !== 'string') throw new Error('Invalid Sonar URL');
+    const url = new URL(raw.sonarUrl);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid Sonar URL');
+  }
+  const stateDir = await canonical(resolve(raw.stateDir));
+  const seen = new Set<string>();
+  for (const repo of raw.repos) {
+    if (!object(repo) || typeof repo.slug !== 'string' || !/^[a-z\d](?:[a-z\d-]{0,38})\/[a-z\d_.-]+$/i.test(repo.slug) || repo.slug.split('/')[1] === '.' || repo.slug.split('/')[1] === '..' || typeof repo.path !== 'string' || !isAbsolute(repo.path)) throw new Error('Invalid authorized GitHub slug or absolute checkout path');
+    const key = repo.slug.toLowerCase();
+    if (seen.has(key)) throw new Error('Duplicate repository authorization');
+    seen.add(key);
+    repo.path = await realpath(repo.path);
+    if (!(await stat(repo.path as string)).isDirectory()) throw new Error('Checkout path must be a directory');
+    if (within(repo.path as string, configPath) || within(repo.path as string, stateDir)) throw new Error('Config and state must be outside target checkouts');
+    if (repo.enabled !== undefined && (!Array.isArray(repo.enabled) || repo.enabled.some(kind => !kinds.includes(kind as Kind)))) throw new Error('Invalid source kind');
+    for (const field of ['allowedPaths', 'uiPaths'] as const) {
+      const paths = repo[field];
+      if (paths !== undefined && (!Array.isArray(paths) || paths.some(path => typeof path !== 'string' || !path || isAbsolute(path) || /^[a-z]:/i.test(path) || path.split(/[\\/]/).some(part => part === '..' || part === '.git') || path.includes('\0')))) throw new Error(`Invalid ${field}`);
+    }
+    for (const field of ['defaultBranch', 'sonarProject'] as const) if (repo[field] !== undefined && (typeof repo[field] !== 'string' || !repo[field])) throw new Error(`Invalid ${field}`);
+    for (const field of ['allowPrRepairs', 'closeDuplicates'] as const) if (repo[field] !== undefined && typeof repo[field] !== 'boolean') throw new Error(`Invalid ${field}`);
+    for (const field of ['repro', 'flake'] as const) if (repo[field] !== undefined) checkCommand(repo[field]);
+    if (repo.checks !== undefined) { if (!Array.isArray(repo.checks)) throw new Error('checks must be an array'); repo.checks.forEach(checkCommand); }
+    if (repo.browser !== undefined) {
+      if (!object(repo.browser) || !Array.isArray(repo.browser.routes) || repo.browser.routes.some(route => typeof route !== 'string')) throw new Error('Invalid browser configuration');
+      checkCommand(repo.browser.command);
+    }
+    if (repo.feeds !== undefined && (!object(repo.feeds) || Object.entries(repo.feeds).some(([kind, path]) => !['incident', 'alert', 'config'].includes(kind) || typeof path !== 'string' || !isAbsolute(path)))) throw new Error('Feeds require absolute file paths');
+  }
+  return { ...raw, stateDir, publish: raw.publish === true } as Config;
+}
+export async function main(args = process.argv.slice(2)): Promise<void> {
+  const [action, ...flags] = args;
+  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH');
+  let file: string | undefined;
+  let once = false;
+  for (let i = 0; i < flags.length; i++) {
+    if (flags[i] === '--config' && !file && flags[i + 1] && !flags[i + 1]!.startsWith('--')) file = flags[++i];
+    else if (flags[i] === '--once' && action === 'run' && !once) once = true;
+    else throw new Error('Invalid or duplicate CLI option');
+  }
+  if (!file) throw new Error('--config is required');
+  const config = await loadConfig(file);
+  if (action === 'run') await run(config, { once });
+  else {
+    const store = new Store(config.stateDir);
+    try { console.log(redact({ time: new Date().toISOString(), event: 'morning.report', entries: store.report() })); }
+    finally { store.close(); }
+  }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch(error => { console.error(redact({ time: new Date().toISOString(), event: 'fatal', message: error instanceof Error ? error.message : String(error) })); process.exitCode = 1; });
+}

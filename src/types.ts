@@ -1,0 +1,10 @@
+export type Kind = 'issue' | 'sonar' | 'dependency' | 'flaky' | 'incident' | 'docs' | 'pull-request' | 'alert' | 'config';
+export type Command = { file: string; args: string[]; timeoutMs?: number };
+export type Signal = { id: string; kind: Kind; repo: string; title: string; detail: string; evidence: string[]; url?: string; issue?: number; pull?: number; base?: string; data?: Record<string, unknown> };
+export type RepoConfig = { slug: string; path: string; defaultBranch?: string; sonarProject?: string; enabled?: Kind[]; allowedPaths?: string[]; repro?: Command; checks?: Command[]; browser?: { command: Command; routes: string[] }; uiPaths?: string[]; feeds?: Partial<Record<'incident' | 'alert' | 'config', string>>; flake?: Command; allowPrRepairs?: boolean; closeDuplicates?: boolean };
+export type Config = { stateDir: string; repos: RepoConfig[]; intervalMs?: number; concurrency?: number; publish?: boolean; tirion?: string; scan?: Command; sonarUrl?: string };
+export type History = { related: { number: number; type: 'issue' | 'pull'; state: string; title: string; body: string; url?: string }[]; merges: { sha: string; subject: string }[]; priorFixes: { sha: string; subject: string }[] };
+export type Assessment = { disposition: 'repair' | 'duplicate' | 'already-fixed' | 'report-only'; reason: string; canonicalIssue?: number; fixRef?: string; allowedPaths: string[]; evidence: string[] };
+export type Repair = { base: string; sha: string; worktree: string };
+export type Verification = { passed: boolean; reason: string; evidence: string[] };
+export type PublishResult = { status: 'published' | 'recorded' | 'blocked' | 'waiting'; reason: string; url?: string };

@@ -1,0 +1,17 @@
+{
+  "stateDir": "/REPLACE_WITH_YOUR_OWN_ABSOLUTE_PATH/nightcrew-state",
+  "repos": [
+    {
+      "slug": "NeetigyaShah/nightshift",
+      "path": "/REPLACE_WITH_YOUR_OWN_ABSOLUTE_PATH/nightshift",
+      "defaultBranch": "main",
+      "enabled": [],
+      "allowedPaths": ["src/", "test/", "README.md"],
+      "allowPrRepairs": false,
+      "closeDuplicates": false
+    }
+  ],
+  "intervalMs": 60000,
+  "concurrency": 1,
+  "publish": false
+}

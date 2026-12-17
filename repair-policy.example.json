@@ -1,0 +1,37 @@
+{
+  "protocol": "nightcrew-v1",
+  "broker": "/usr/bin/node",
+  "brokerArgs": ["/absolute/nightcrew/checkout/src/broker.ts"],
+  "localProof": true,
+  "repos": {
+    "operator/local-fixture": {
+      "path": "/absolute/nonsecret/fixture-checkout",
+      "base": "0000000000000000000000000000000000000000",
+      "paths": ["src/fixture.ts", "test/fixture.test.ts"],
+      "consent": "Local evidence-backed maintenance only; no publication, production access, configuration changes or arbitrary PR repair.",
+      "regression": {
+        "file": "/usr/bin/node",
+        "args": ["test/trusted-regression-runner.mjs"],
+        "timeoutMs": 120000
+      },
+      "checks": [
+        {
+          "file": "/usr/bin/node",
+          "args": ["test/trusted-check-runner.mjs"],
+          "timeoutMs": 120000
+        }
+      ],
+      "historicalGood": "1111111111111111111111111111111111111111",
+      "suspectLimit": 30,
+      "uiPaths": ["src/fixture.ts"],
+      "routes": ["/fixture"],
+      "browser": {
+        "file": "/usr/bin/node",
+        "args": ["test/trusted-local-browser-runner.mjs"],
+        "timeoutMs": 120000
+      },
+      "nonUiReason": "Only relevant when the changed paths do not intersect the declared UI scope.",
+      "duplicates": []
+    }
+  }
+}
