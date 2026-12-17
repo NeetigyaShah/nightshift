@@ -5,12 +5,13 @@ import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { discover, history } from './discovery.ts';
-import { assess, repair, verify } from './repair.ts';
+import { assess, preflightPilot, repair, verify } from './repair.ts';
+import { pilotWorkflow, repairRounds } from './pilot.ts';
 import { publish } from './publisher.ts';
 import { Store } from './store.ts';
 import type { Assessment, Config, History, PublishResult, Repair, RepoConfig, Signal, Verification } from './types.ts';
 
-export const defaultServices = { discover, history, assess, repair, verify, publish };
+export const defaultServices = { discover, history, assess, repair, verify, publish, preflightPilot };
 export type Services = typeof defaultServices;
 const visibility = 120_000;
 async function vortexStatus(file: string, target: string, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
@@ -90,18 +91,31 @@ function assessment(value: Assessment): Assessment {
   return value;
 }
 export async function run(config: Config, options: { once?: boolean; services?: Services; store?: Store; queue?: WorkQueue } = {}): Promise<void> {
-  await readiness(config);
   const services = options.services ?? defaultServices;
+  const pilot = config.pilot;
+  const pilotRepo = pilot && config.repos.find(repo => repo.slug.toLowerCase() === pilot.repo.toLowerCase());
+  if (pilot) {
+    if (config.publish === true || !pilotRepo || !Number.isSafeInteger(pilot.issue) || pilot.issue < 1 ||
+        (pilotRepo.enabled && !pilotRepo.enabled.includes('issue'))) throw new Error('Invalid read-only pilot repository or issue');
+    await services.preflightPilot(config, pilotRepo);
+  } else await readiness(config);
+  const accept = (signal: Signal) => !pilot || (signal.kind === 'issue' && signal.issue === pilot.issue &&
+    signal.repo.toLowerCase() === pilotRepo!.slug.toLowerCase());
+  const kind = pilot ? 'pilot-case' : 'case';
   const store = options.store ?? new Store(config.stateDir);
   const queue = options.queue ?? createWorkQueue({ eventStore: createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') }), leaseVisibilityMs: visibility });
   const worker = randomUUID();
   async function handoff(): Promise<void> {
-    for (const item of store.pending()) await queue.enqueue({ idempotencyKey: `${item.id}:${item.generation}`, kind: 'case', maxAttempts: 1, payload: { caseId: item.id, generation: item.generation } });
+    for (const item of store.pending(!!pilot)) {
+      if (!accept(store.signal(item.id))) continue;
+      await queue.enqueue({ idempotencyKey: `${item.id}:${item.generation}`, kind, maxAttempts: pilot ? 3 : 1, payload: { caseId: item.id, generation: item.generation } });
+    }
   }
   async function execute(id: string, generation: number, assertLease: () => void): Promise<void> {
     const state = store.state(id);
     if (!state || state.generation !== generation || state.status === 'done' || state.due > Date.now()) return;
     const signal = store.signal(id);
+    if (id.startsWith('pilot-') !== !!pilot || !accept(signal)) throw new Error('Case is outside the selected workflow scope');
     const repo = config.repos.find(candidate => candidate.slug.toLowerCase() === signal.repo.toLowerCase());
     if (!repo) throw new Error('Case repository is not authorized');
     let ownership = store.claim(`${repo.slug.toLowerCase()}:${signal.issue ? `issue:${signal.issue}` : `${signal.kind}:${signal.id}`}`, id, visibility);
@@ -179,13 +193,70 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         return result;
       }
     };
+    const pilotStages: typeof stages = {
+      detective: async () => {
+        const result = await stages.history!() as History;
+        return { related: result.related.length, merges: result.merges.length };
+      },
+      investigator: async () => {
+        const result = await stages.assess!() as Assessment;
+        if (result.disposition === 'repair' && (!result.rootCause?.trim() || !result.acceptance ||
+            !/^[a-f0-9]{40}$/.test(result.acceptance.base) || !result.acceptance.scenario.trim() ||
+            !result.acceptance.expected.trim() || !result.acceptance.observed.trim())) throw new Error('Pilot baseline evidence is incomplete');
+        return { disposition: result.disposition };
+      },
+      handover: () => stage('publication', async () => {
+        for (const round of [...repairRounds].reverse()) {
+          const verdict = store.output<Verification>(id, `verification-${round}`);
+          if (!verdict) continue;
+          const candidate = store.output<Repair>(id, `repair-${round}`)!;
+          const evidence = { attempt: round, base: candidate.base, candidate: candidate.sha, vortex: candidate.vortex, sonarQualityGate: 'not-run' };
+          return verdict.passed
+            ? { status: 'recorded', reason: 'Candidate independently verified; publishing disabled', ...evidence }
+            : { status: 'blocked', reason: verdict.reason, ...evidence };
+        }
+        return { status: 'recorded', reason: store.output<Assessment>(id, 'assessment')?.reason ?? 'No candidate admitted' };
+      }),
+    };
+    for (const round of repairRounds) {
+      pilotStages[`engineer-${round}`] = async () => {
+        const a = assessment(store.output<Assessment>(id, 'assessment')!);
+        acquireCanonical(a);
+        const previous = round > 1 ? {
+          candidate: store.output<Repair>(id, `repair-${round - 1}`)!,
+          verification: store.output<Verification>(id, `verification-${round - 1}`)!,
+        } : undefined;
+        if (previous && (!previous.candidate || previous.verification?.retryable !== true || previous.verification.passed)) throw new Error('Correction not authorized by the inspector');
+        const candidate = await stage(`repair-${round}`, () => services.repair(config, repo, signal, store.output<History>(id, 'history')!, a, id, { number: round, previous }), value => {
+          if (!value || value.base !== a.acceptance?.base || !/^[a-f0-9]{40}$/.test(value.sha) || value.sha === value.base || !value.worktree ||
+              !value.vortex || value.vortex.candidate !== value.sha || value.vortex.project !== repo.sonarProject ||
+              value.vortex.status !== 'passed' || !/^[a-f0-9]{64}$/.test(value.vortex.diffSha256)) throw new Error('Pilot requires candidate-bound Vortex evidence');
+          return value;
+        });
+        return { candidate: candidate.sha };
+      };
+      pilotStages[`inspector-${round}`] = async () => {
+        const verdict = await stage(`verification-${round}`, () => services.verify(config, repo, signal,
+          assessment(store.output<Assessment>(id, 'assessment')!), store.output<Repair>(id, `repair-${round}`)!), value => {
+          if (!value || typeof value.passed !== 'boolean' || typeof value.reason !== 'string' || !Array.isArray(value.evidence) ||
+              (value.passed && (!value.evidence.length || value.retryable))) throw new Error('Invalid pilot verification');
+          return value;
+        });
+        return { passed: verdict.passed, retryable: !verdict.passed && verdict.retryable === true };
+      };
+    }
     try {
-      // Waiting on analysis only re-enters publication, retaining every expensive output.
-      if (store.output<PublishResult>(id, 'publication')?.status === 'waiting') { await stages.publish!(); return; }
+      // Preserve previously recorded legacy cases and checkpoints on their original graph.
+      if (!pilot && store.output<PublishResult>(id, 'publication')?.status === 'waiting') { await stages.publish!(); return; }
       const tools = new ToolRegistry();
-      for (const [name, execute] of Object.entries(stages)) tools.register(tool({ name, description: `Execute durable ${name} phase`, inputSchema: {}, execute: async () => JSON.parse(JSON.stringify(await execute())) as JsonValue }));
-      const workflow = defineWorkflow({ id: 'nightcrew-case', name: 'NightCrew case', steps: [inputStep(), ...Object.keys(stages).map(name => toolStep(name, name, { arguments: {} })), outputStep('final', { inputFrom: 'nodes.publish.content' })] }).workflow;
+      const activeStages = pilot ? pilotStages : stages;
+      for (const [name, execute] of Object.entries(activeStages)) tools.register(tool({ name, description: `Execute durable ${name} phase`, inputSchema: {}, execute: async () => JSON.parse(JSON.stringify(await execute())) as JsonValue }));
+      const workflow = pilot ? pilotWorkflow() : defineWorkflow({ id: 'nightcrew-case', name: 'NightCrew case', steps: [inputStep(), ...Object.keys(stages).map(name => toolStep(name, name, { arguments: {} })), outputStep('final', { inputFrom: 'nodes.publish.content' })] }).workflow;
       const runner = new AgentWorkflowRunner({ runtime: new OmegaRuntime({ tools }), onEvent: async (event: AgentWorkflowStreamEvent) => {
+        if (pilot && (event.kind === 'workflow.step.started' || event.kind === 'workflow.step.finished' || event.kind === 'workflow.step.failed')) {
+          assertOwned();
+          store.log(event.kind, { node: event.nodeId }, id);
+        }
         if (event.kind !== 'workflow.checkpointed' || !event.checkpoint) return;
         // Publication settles synchronously; later runner events must not resurrect its checkpoint.
         if (store.state(id)?.generation !== generation || store.state(id)?.status === 'done') return;
@@ -193,16 +264,31 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         store.checkpoint(id, event.checkpoint);
       } });
       const checkpoint = store.checkpoint(id);
-      const result = checkpoint && checkpoint.phase !== 'finished'
-        ? await runner.resume(workflow, { input: { caseId: id } }, { checkpoint })
-        : await runner.run(workflow, { input: { caseId: id } });
+      if (pilot && checkpoint) store.log('pilot.recovery', { phase: checkpoint.phase, superstep: checkpoint.superstep }, id);
+      const input = { caseId: id };
+      const result = pilot && checkpoint?.phase === 'finished' ? undefined : checkpoint && checkpoint.phase !== 'finished'
+        ? await runner.resume(workflow, { input }, { checkpoint })
+        : await runner.run(workflow, { input });
+      if (pilot) {
+        const disposition = store.output<PublishResult>(id, 'publication');
+        if ((result && result.status !== 'succeeded') || !disposition || !['recorded', 'blocked'].includes(disposition.status)) throw new Error('Pilot did not complete with a local handover');
+        assertOwned();
+        store.settle(id, false, 60_000, generation);
+        store.log('case.finished', disposition, id);
+        return;
+      }
       const settled = store.state(id);
-      if (result.status !== 'succeeded' || !settled || (settled.status !== 'done' && !(settled.status === 'waiting' && settled.generation > generation))) throw new Error(`Workflow did not settle successfully: ${result.status}`);
+      if (result?.status !== 'succeeded' || !settled || (settled.status !== 'done' && !(settled.status === 'waiting' && settled.generation > generation))) throw new Error(`Workflow did not settle successfully: ${result?.status}`);
     } catch (error) {
       // Only the still-fenced owner may admit a new generation. Never erase durable outputs/checkpoints.
       try {
         assertOwned();
-        if (store.output(id, 'repair-intent') && !store.output(id, 'repair')) {
+        if (pilot) {
+          const disposition = { status: 'blocked', reason: 'Pilot workflow failed; review its last checkpoint and worker capability before restarting' };
+          store.save(id, 'publication', disposition);
+          store.settle(id, false, 60_000, generation);
+          store.log('case.finished', disposition, id);
+        } else if (store.output(id, 'repair-intent') && !store.output(id, 'repair')) {
           store.save(id, 'publication', { status: 'blocked', reason: 'Repair interrupted; operator reconciliation required' });
           store.settle(id, false, 60_000, generation);
         } else store.retry(id, generation);
@@ -211,7 +297,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     } finally { clearInterval(timer); canonical?.release(); ownership.release(); }
   }
   async function consume(): Promise<boolean> {
-    const lease = await queue.lease(worker, { kind: 'case' });
+    const lease = await queue.lease(worker, { kind });
     if (!lease) return false;
     let alive = true;
     let expires = lease.item.leaseExpiresAt ?? 0;
@@ -235,14 +321,18 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     return true;
   }
   try {
+    if (pilot) {
+      store.startRun();
+      store.log('pilot.preflight.passed', { repo: pilot.repo, issue: pilot.issue, publishing: false });
+    }
     do {
-      for (const repo of config.repos) {
+      for (const repo of pilotRepo ? [pilotRepo] : config.repos) {
         try {
           const result = await services.discover(config, repo);
           for (const error of result.errors) store.log('source.error', { repo: repo.slug, ...error });
           for (const signal of result.signals) {
-            if (signal.repo.toLowerCase() !== repo.slug.toLowerCase()) { store.log('source.rejected', { repo: repo.slug, reason: 'Repository mismatch' }); continue; }
-            store.inbox(signal);
+            if (signal.repo.toLowerCase() !== repo.slug.toLowerCase() || !accept(signal)) { store.log('source.rejected', { repo: repo.slug, reason: 'Outside authorized case scope' }); continue; }
+            store.inbox(signal, !!pilot);
           }
         } catch (error) { store.log('source.error', { repo: repo.slug, message: error instanceof Error ? error.message : String(error) }); }
       }

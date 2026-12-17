@@ -87,6 +87,11 @@ export async function execute(request: unknown) {
   const root = await canonical(t.root);
   const role = text(t.role);
   const receipt = (code: number, result: unknown) => ({ protocol: 'nightcrew-v1', isolated: true, network: 'denied', secrets: 'none', production: 'denied', treeStopped: true, code, stdout: '', stderr: '', result });
+  if (role === 'preflight') {
+    if (root !== source || t.publishing !== false) throw Error('Invalid pilot preflight');
+    // This broker can run isolated checks but cannot attest the model transport or Vortex.
+    return receipt(1, { modelTransport: 'unavailable', vortex: 'unavailable' });
+  }
   if (role === 'snapshot') {
     const src = await canonical(t.source);
     if (src !== source && !(inside(repairRoot, src) && /^case-[\w-]{1,100}$/.test(relative(repairRoot, src)))) throw Error('Untrusted snapshot source');

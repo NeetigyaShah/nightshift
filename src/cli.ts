@@ -1,6 +1,8 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { localTriage } from './local-triage.ts';
 import { run } from './crew.ts';
 import { Store, redact } from './store.ts';
 import type { Command, Config, Kind } from './types.ts';
@@ -61,11 +63,33 @@ export async function loadConfig(file: string): Promise<Config> {
     }
     if (repo.feeds !== undefined && (!object(repo.feeds) || Object.entries(repo.feeds).some(([kind, path]) => !['incident', 'alert', 'config'].includes(kind) || typeof path !== 'string' || !isAbsolute(path)))) throw new Error('Feeds require absolute file paths');
   }
+  if (raw.pilot !== undefined) {
+    const pilot = raw.pilot;
+    if (!object(pilot) || Object.keys(pilot).some(key => !['repo', 'issue'].includes(key)) ||
+        typeof pilot.repo !== 'string' || !seen.has(pilot.repo.toLowerCase()) ||
+        !Number.isSafeInteger(pilot.issue) || Number(pilot.issue) < 1 || raw.publish === true) {
+      throw new Error('Pilot requires an allowlisted repo and positive issue number; publishing must be disabled');
+    }
+  }
   return { ...raw, stateDir, publish: raw.publish === true } as Config;
 }
 export async function main(args = process.argv.slice(2)): Promise<void> {
   const [action, ...flags] = args;
-  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH');
+  if (action === 'local-triage') {
+    const { values } = parseArgs({ args: flags, options: {
+      snapshot: { type: 'string' }, 'state-dir': { type: 'string' }, doc: { type: 'string', multiple: true }, 'pause-after-detective': { type: 'boolean' },
+    } });
+    if (!values.snapshot || !values['state-dir']) throw new Error('Usage: local-triage --snapshot PATH --state-dir DIRECTORY [--doc REPO_PATH] [--pause-after-detective]');
+    const checkout = await realpath(fileURLToPath(new URL('..', import.meta.url)));
+    const stateDir = await canonical(resolve(values['state-dir'], 'model-triage-v2'));
+    if (within(checkout, stateDir)) throw new Error('Local triage state must be outside the NightCrew checkout');
+    const { note, ...status } = await localTriage({ snapshot: resolve(values.snapshot), stateDir, checkout,
+      docs: values.doc ?? [], pause: values['pause-after-detective'] === true });
+    console.log(redact({ time: new Date().toISOString(), event: 'local-triage.result', ...status }));
+    if (note) console.log(JSON.parse(redact(note)));
+    return;
+  }
+  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | local-triage --snapshot PATH --state-dir DIRECTORY');
   let file: string | undefined;
   let once = false;
   for (let i = 0; i < flags.length; i++) {

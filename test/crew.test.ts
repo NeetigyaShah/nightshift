@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createWorkQueue, createWorkQueueSqliteEventStore } from '@future-agi/omega-core';
 import { run, type Services } from '../src/crew.ts';
 import { Store, signalKey } from '../src/store.ts';
-import type { Assessment, Config, Repair, Signal } from '../src/types.ts';
+import type { Assessment, Config, Repair, RepairAttempt, Signal } from '../src/types.ts';
 
 const repairAssessment: Assessment = {
   disposition: 'repair', reason: 'Reproduced locally', allowedPaths: ['fixture.ts'], evidence: ['fixture repro'],
@@ -27,6 +30,7 @@ async function fixture(signals: Signal[]) {
   const publications: { signal: Signal; assessment: Assessment; candidate?: Repair }[] = [];
   const effects: string[] = [];
   const services: Services = {
+    preflightPilot: async () => { assert.fail('Legacy fixture unexpectedly ran pilot preflight'); },
     discover: async () => ({ signals, errors: [] }),
     history: async (_config, _repo, s) => {
       calls.history.push(s.id);
@@ -205,4 +209,163 @@ test('failed browser or Git verification never routes to the publisher', { timeo
     assert.equal(publisherCalls, 0);
     assert.equal(f.calls.verify.length, 2, 'blocked completed cases must not retry verification');
   } finally { await f.cleanup(); }
+});
+
+// The live broker is not invoked here. These ports exercise the real Omega graph and SQLite stores only.
+async function pilotFixture() {
+  const selected = { ...signal('selected'), issue: 10 };
+  const other = { ...signal('other'), issue: 11 };
+  const f = await fixture([selected, other, { ...selected, repo: 'foreign/local' }]);
+  f.config.pilot = { repo: selected.repo, issue: selected.issue };
+  f.config.repos[0]!.sonarProject = 'fixture';
+  f.services.preflightPilot = async () => {};
+  f.services.assess = async (...args) => {
+    f.calls.assess.push(args[2].id);
+    return { ...repairAssessment, rootCause: 'Fixture behavior', acceptance: {
+      base: 'a'.repeat(40), scenario: 'Fixture scenario', expected: 'new', observed: 'old',
+    } };
+  };
+  const attempts: RepairAttempt[] = [];
+  const candidates: Repair[] = [];
+  f.services.repair = async (_config, repo, _signal, _history, _assessment, _id, attempt) => {
+    assert.ok(attempt);
+    attempts.push(attempt);
+    const sha = 'b'.repeat(39) + attempt.number;
+    const candidate = { base: 'a'.repeat(40), sha, worktree: join(repo.path, String(attempt.number)),
+      vortex: { project: 'fixture', candidate: sha, diffSha256: 'c'.repeat(64), status: 'passed' as const } };
+    candidates.push(candidate);
+    return candidate;
+  };
+  f.services.publish = async () => assert.fail('Pilot invoked the publisher');
+  function id(): string {
+    const rows = f.store.db.prepare("SELECT id FROM cases WHERE id LIKE 'pilot-%'").all();
+    assert.equal(rows.length, 1);
+    return String(rows[0]!.id);
+  }
+  return { f, selected, id, attempts, candidates };
+}
+
+test('pilot limits intake to one issue and passes independent rejection to the next repair', async () => {
+  const { f, selected, id, attempts, candidates } = await pilotFixture();
+  const inspected: string[] = [];
+  f.services.verify = async (_config, _repo, _signal, _assessment, candidate) => {
+    inspected.push(candidate.sha);
+    return inspected.length === 1
+      ? { passed: false, retryable: true, reason: 'Fixture assertion failed', evidence: ['observed false'] }
+      : { passed: true, reason: 'Fixture assertion passed', evidence: ['observed true'] };
+  };
+  try {
+    await f.once();
+    assert.deepEqual(f.calls.history, [selected.id]);
+    assert.deepEqual(f.calls.assess, [selected.id]);
+    assert.deepEqual(attempts.map(attempt => attempt.number), [1, 2]);
+    assert.equal(attempts[1]?.previous?.candidate.sha, candidates[0]?.sha);
+    assert.equal(attempts[1]?.previous?.verification.reason, 'Fixture assertion failed');
+    assert.deepEqual(inspected, candidates.map(candidate => candidate.sha));
+    assert.equal(f.store.checkpoint(id())?.phase, 'finished');
+    assert.equal(f.store.output<{ status: string }>(id(), 'publication')?.status, 'recorded');
+    assert.equal(f.store.state(id())?.status, 'done');
+    f.restart();
+    f.services.discover = async () => ({ signals: [{ ...selected, detail: 'A later version of the same issue' }], errors: [] });
+    await f.once();
+    assert.equal(attempts.length, 2);
+    assert.equal(f.store.state(id())?.status, 'done');
+  } finally { await f.cleanup(); }
+});
+
+test('pilot stops at three rejected candidates and never publishes', async () => {
+  const { f, id, attempts } = await pilotFixture();
+  f.services.verify = async () => ({ passed: false, retryable: true, reason: 'Still incorrect', evidence: ['fixture'] });
+  try {
+    await f.once();
+    assert.deepEqual(attempts.map(attempt => attempt.number), [1, 2, 3]);
+    assert.equal(f.store.output<{ status: string }>(id(), 'publication')?.status, 'blocked');
+  } finally { await f.cleanup(); }
+});
+
+test('pilot does not try to correct an infrastructure failure', async () => {
+  const { f, id, attempts } = await pilotFixture();
+  f.services.verify = async () => ({ passed: false, reason: 'Worker unavailable', evidence: [] });
+  try {
+    await f.once();
+    assert.equal(attempts.length, 1);
+    assert.equal(f.store.output<{ status: string }>(id(), 'publication')?.status, 'blocked');
+  } finally { await f.cleanup(); }
+});
+
+test('pilot refuses publishing and fails before intake if worker preflight is missing', async () => {
+  const { f } = await pilotFixture();
+  f.services.preflightPilot = async () => { throw new Error('Worker capability unavailable'); };
+  f.services.discover = async () => assert.fail('Intake started without preflight');
+  try {
+    f.config.publish = true;
+    await assert.rejects(f.once(), /invalid read-only pilot/i);
+    f.config.publish = false;
+    await assert.rejects(f.once(), /worker capability unavailable/i);
+    assert.equal(f.store.db.prepare('SELECT count(*) AS count FROM cases').get()?.count, 0);
+  } finally { await f.cleanup(); }
+});
+
+test('pilot does not inspect a candidate with mismatched Vortex evidence', async () => {
+  const { f, id } = await pilotFixture();
+  const repair = f.services.repair;
+  f.services.repair = async (...args) => {
+    const candidate = await repair(...args);
+    return { ...candidate, vortex: { ...candidate.vortex!, candidate: candidate.base } };
+  };
+  f.services.verify = async () => assert.fail('Vortex evidence mismatch reached the inspector');
+  try {
+    await f.once();
+    assert.equal(f.store.output<{ status: string }>(id(), 'publication')?.status, 'blocked');
+    assert.equal(f.store.output(id(), 'verification-1'), undefined);
+  } finally { await f.cleanup(); }
+});
+
+test('pilot survives a hard kill in inspection and retains completed stages', { timeout: 40_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'nightcrew-pilot-recovery-'));
+  const script = fileURLToPath(new URL('./fixtures/pilot-process.ts', import.meta.url));
+  const workers: ReturnType<typeof spawn>[] = [];
+  const launch = (phase: string) => {
+    const child = spawn(process.execPath, [script, root, phase], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    workers.push(child);
+    return child;
+  };
+  try {
+    const initial = launch('interrupt');
+    const exit = once(initial, 'exit');
+    const first = await Promise.race([once(initial, 'message'), exit]);
+    assert.equal(first[0], 'inspector-started');
+    assert.equal(initial.kill('SIGKILL'), true);
+    assert.deepEqual(await exit, [null, 'SIGKILL']);
+    const stateDir = join(root, 'state');
+    const before = new Store(stateDir);
+    let id: string;
+    try {
+      id = String(before.db.prepare('SELECT id FROM cases').get()?.id);
+      assert.equal(before.checkpoint(id)?.phase, 'after_superstep');
+      assert.ok(before.output(id, 'repair-1'));
+      assert.equal(before.output(id, 'verification-1'), undefined);
+      // The killed process cannot renew: move the test case lease past expiry without waiting two minutes.
+      before.db.prepare('UPDATE ownership SET expires=0').run();
+    } finally { before.close(); }
+    const resumed = launch('resume');
+    assert.deepEqual(await once(resumed, 'exit'), [0, null]);
+    const after = new Store(stateDir);
+    try {
+      assert.equal(after.state(id)?.status, 'done');
+      assert.equal(after.output<{ passed: boolean }>(id, 'verification-1')?.passed, true);
+      assert.equal(after.checkpoint(id)?.phase, 'finished');
+      const runs = await readdir(join(stateDir, 'runs'));
+      assert.equal(runs.length, 2);
+      const entries = (await Promise.all(runs.map(file => readFile(join(stateDir, 'runs', file), 'utf8')))).join('');
+      assert.match(entries, /"event":"pilot.recovery"/);
+      assert.equal((entries.match(/"event":"workflow.step.started"[^\n]+"node":"engineer-1"/g) ?? []).length, 1);
+    } finally { after.close(); }
+  } finally {
+    for (const worker of workers) if (worker.exitCode === null && worker.signalCode === null) {
+      const exit = once(worker, 'exit');
+      if (worker.kill('SIGKILL')) await exit;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
 });

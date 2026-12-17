@@ -56,6 +56,63 @@ npm run nightcrew -- report --config FILE
 
 This core config-only scenario needs no network reads or configured agents/commands. Nested differences yield sanitized path evidence, not raw values or production configuration changes; matching snapshots yield no candidate. Discovery is not repair authorization. `nightcrew.example.json` starts with `enabled: []`; toggle it to `["config"]` and add the external feed for this exercise. Empty `enabled` disables intake; omitting it enables default/configured sources that may read the network. `publish: false` blocks publisher effects, not commands or agents you later configure.
 
+## Read-only Windows walkthrough: config drift with two model calls
+
+`local-triage` reuses the rule-based snapshot comparison. It takes **one observed difference** and includes non-sensitive numeric or boolean values (for example, `expected 3, actual 1`). Snapshot strings and values under sensitive keys are not sent. Detective explains possible impact using selected local docs. Investigator receives the same finding and excerpts plus the saved Detective note in a separate Omega model call and writes the human handover. Citations are checked against the supplied sources and exact quotes; a claim with no valid citations is reported as `impact unknown`. Citation checks verify provenance, not interpretation, so a human should still review the quoted text.
+
+The only network destination is your explicitly configured model endpoint. There is no GitHub, Tirion, repair, or SonarQube action. Only pass `--doc` for repository-relative UTF-8 Markdown you are authorized to send to that provider. The extractor uses bounded excerpts from lines mentioning the dotted setting or JSON Pointer. It does not scan the entire repository. Keep credentials and private material out of docs and snapshots. The external state directory contains the supplied excerpts and model output in SQLite; keep it private. Run logs contain step metadata, not prompts, provider responses, or API keys.
+
+### Configure a model for NightCrew
+
+Use Node 22.18+ and the installed npm dependencies. NightCrew does not use a Tirion/Omega chat sign-in or automatically load `.env`. Set the project-specific variables in the PowerShell session that runs NightCrew. Supply a text model that supports the OpenAI-compatible Chat Completions API and follows JSON output instructions. For example, if your OpenAI project has access to `gpt-4.1-mini`:
+
+```powershell
+$env:NIGHTCREW_MODEL_BASE_URL = 'https://api.openai.com/v1'
+$env:NIGHTCREW_MODEL_ID = 'gpt-4.1-mini'
+$key = Read-Host 'OpenAI project API key' -AsSecureString
+$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($key)
+try { Set-Item -Path Env:NIGHTCREW_MODEL_API_KEY -Value ([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)) }
+finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr); $key.Dispose() }
+```
+
+For another provider, use its HTTPS API base URL (omit `/chat/completions`), model ID, and API key. A loopback server serving a real local model can use HTTP and does not require a key. If no model is configured, the command exits with an explicit message; it does not substitute a canned result. When finished, clear the session key with `Remove-Item Env:NIGHTCREW_MODEL_API_KEY`.
+
+### Example 1: docs explain the impact; stop and resume
+
+From the NightCrew checkout in PowerShell, use the bundled sample (or substitute `E:\config-snapshot.json`):
+
+```powershell
+$snapshot = (Resolve-Path 'examples/config-triage/snapshot.json').Path
+$known = Join-Path $env:TEMP ('nightcrew-known-' + [guid]::NewGuid().ToString('N'))
+$doc = 'examples/config-triage/retry-behavior.md'
+npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc $doc --pause-after-detective
+npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc $doc
+```
+
+The first command exits after SQLite saves Detective with `completed: ["input", "detective"]` and `next: ["investigator"]`. The second command is a new process: it logs `local-triage.resumed` and starts only Investigator using the frozen inputs. Expect a cited explanation that fewer retries give the sample service fewer chances to recover from a transient failure. Run the second command again to read the saved note without making a model call. After an abrupt kill, an unfinished step can be rerun after the old process's lease expires (up to 30 seconds); a saved Detective step is not rerun. Keep the same arguments and state to resume; state and UTC logs are under `$known/model-triage-v2/`.
+
+### Example 2: docs do not explain the impact
+
+Use a fresh state directory and select the schema-only document instead of the behavior document:
+
+```powershell
+$snapshot = (Resolve-Path 'examples/config-triage/snapshot.json').Path
+$unknown = Join-Path $env:TEMP ('nightcrew-unknown-' + [guid]::NewGuid().ToString('N'))
+npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $unknown --doc 'examples/config-triage/retry-schema.md'
+```
+
+The snapshot still establishes `expected 3, actual 1`. The document describes the setting's type and default but not its behavior, so the expected handover is `impact unknown`. These are sample service docs, not observations from a deployed system.
+
+## Single-issue pilot (no remote writes)
+
+Run `npm run check` and `npm test` on Node 22.18+ on Windows or Linux. Those tests exercise the real Omega graph and SQLite stores with local test ports; they do not prove GitHub, Tirion, Vortex, or the SonarQube quality gate.
+
+For a live pilot, select **one ordinary reproducible functional bug** in a repository the operator has authorized. Add `"pilot": {"repo":"OWNER/REPO","issue":123}` to an external config with `"publish":false`. The selected repository must be in `repos`, have `issue` enabled (or omit `enabled`), and have an explicit `sonarProject`. Configure the absolute trusted `tirion` executable, operator-owned `repair-policy.json`, pinned base, allowed paths, and independent scenario harness. Use the same scenario for the failing baseline and candidate; include Playwright assertions for affected UI routes. The pilot cannot push branches, comment on issues, or open a PR. `npm run nightcrew -- run --config FILE --once` runs one pass; `npm run nightcrew -- report --config FILE` reads recorded status. `recorded` alone does not mean a fix passed: look for the explicit independently verified result and its receipts.
+
+Live repair requires Linux, GitHub read access, and an operator-provisioned broker that enforces worker isolation. The bundled broker **does not** provide an authenticated confined model transport or a Vortex analysis receipt. It refuses pilot preflight rather than falling back to running Tirion outside confinement. A trusted `nightcrew-v1` broker must prove the actual isolated model and Vortex capabilities for the configured project before admitting work. The `preflight` reply's `result` includes `modelTransport: "ready"`, `vortex: "ready"`, and `vortexProject` only when verified. The build result must include independently collected `vortex` evidence (project, `status: "passed"`, and `diffSha256` for the analyzed patch). The digest is over the UTF-8 output of `git diff --binary --full-index --no-ext-diff --no-textconv --no-renames BASE CANDIDATE --`, including the regression test. An agent's claim of success is not that receipt. Vortex is not the SonarQube project quality gate. Operator credentials are provisioned outside the checkout; `.env.example` lists existing process settings without secrets.
+
+Pilot state stays in the external `stateDir`. The SQLite queue, case outputs, and graph checkpoints must be kept together. Step events go to UTC JSONL files in `stateDir/runs/`. Restart with the same config and state after the previous process stops and its leases expire. A completed stage is reused; an interrupted stage can run again. If a repair lock, worker session, or candidate is ambiguous, reconcile it out of band before a new attempt; do not delete state or kill an unknown process to bypass fencing. A settled pilot will not re-admit an edited version of the same issue in that state directory. Use a fresh external state directory only for an intentionally new pilot run. The pilot is not a production overnight deployment.
+
 ## Intake and repair boundaries
 
 - **Issues and Sonar:** GitHub reads require installed `git`/`gh` and pre-provisioned read access. Sonar requires `sonarProject`, a trusted HTTPS `sonarUrl`, and protected process authentication. Treat all incoming content as untrusted; analysis agents receive no repository write credentials.
