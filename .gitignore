@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+
+# Keep raw runtime logs private. Add only reviewed evidence under this folder.
+/runs/*
+!/runs/submission/
