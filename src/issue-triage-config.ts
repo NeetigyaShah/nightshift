@@ -7,6 +7,7 @@ export type TriageHistoryConfig = {
   repositoryId: string;
   repositorySlug: string;
   app: { id: string; installationId: string };
+  review?: 'report' | 'publish';
 };
 
 export type TriageConfig = {
@@ -93,11 +94,14 @@ export function validateTriageConfig(config: Config): TriageConfig {
   let history: TriageHistoryConfig | undefined;
   if (value.history !== undefined) {
     const input = record(value.history), historyApp = record(input?.app);
-    if (!input || !only(input, ['repositoryId', 'repositorySlug', 'app']) || id(input.repositoryId) !== repositoryId ||
+    if (!input || !only(input, ['repositoryId', 'repositorySlug', 'app', 'review']) || id(input.repositoryId) !== repositoryId ||
         input.repositorySlug !== repo.slug || !historyApp || !only(historyApp, ['id', 'installationId'])) return bad();
     const appId = id(historyApp.id), installationId = id(historyApp.installationId);
     if (!appId || !installationId || appId === id(app.id) || installationId === id(app.installationId)) return bad();
-    history = { repositoryId, repositorySlug: repo.slug, app: { id: appId, installationId } };
+    const review = input.review;
+    if (review !== undefined && review !== 'report' && review !== 'publish') return bad();
+    if (review === 'publish' && (!effects.labels || !effects.reply || !policy.allowReply)) return bad();
+    history = { repositoryId, repositorySlug: repo.slug, app: { id: appId, installationId }, ...(review ? { review } : {}) };
   }
   return { repositoryId, app: { id: id(app.id)!, installationId: id(app.installationId)!, botId: id(app.botId)!, botLogin: app.botLogin },
     startAt, commit: value.commit, evidence, policy: { version: policy.version, labels, holdLabels: [...policy.holdLabels], allowReply: policy.allowReply },

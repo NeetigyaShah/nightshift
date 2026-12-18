@@ -37,7 +37,7 @@ function fixture(pages: ReadonlyMap<string | null, HistoryPage>) {
 }
 
 test('exact shared evidence outranks same-title, different behavior; citations select original text', () => {
-  const merged = pull(35, '🎫 E_QUEUE[7] at Worker.flush; EXPORT never finishes.');
+  const merged = pull(35, '🎫\r\nE_QUEUE[7] at Worker.flush; EXPORT never finishes.');
   const rows = [issue(8, 'Export queue stalls', 'Unrelated quota failure'),
     issue(9, 'Background hangs', 'Worker.flush', 'closed'), merged,
     issue(3, 'Other platform report', 'export never finishes'), issue(4, 'Unrelated', 'Worker.flushLater EE_QUEUE[7] E_QUEUE[7]suffix')];
@@ -77,6 +77,28 @@ test('pure ranking rejects invalid identities and states, collapses repeats, and
   assert.equal(result.matched, 2);
   assert.deepEqual(retrieveHistoryCandidates(query, Array.from({ length: limits.pageItems + 1 }, (_, i) => issue(i + 1))), { status: 'record-limit' });
   assert.deepEqual(retrieveHistoryCandidates({ ...query, hints: [{ kind: 'symptom', text: 'export' }] }, []), { status: 'invalid-input' });
+});
+
+test('paged search counts CRLF bodies without normalizing originals or admitting unsafe controls', async () => {
+  const body = 'x'.repeat(3998) + '\r\nE_QUEUE[7]';
+  const newer = pull(1000, 'Header\r\nE_QUEUE[7]', 'open');
+  const f = fixture(new Map([[null, terminal([newer, issue(999), pull(12, body)])]]));
+  const result = await scanHistoryCandidates(f.input);
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(f.coverage, [{ searched: 2, fullySearched: 1, clippedRecords: [{ number: 12, fields: ['body'] }] }]);
+  assert.deepEqual(f.saved[0]?.candidates.map(c => c.number), [1000]);
+  const conflict = retrieveHistoryCandidates(query, [newer, { ...newer, body: newer.body.replace('\r\n', '\n') }]);
+  assert.deepEqual(conflict, { status: 'snapshot-conflict' });
+  for (const control of ['\r', '\0', '\x0b', '\x7f', '\u202e']) {
+    const invalid = pull(11, `Header${control}E_QUEUE[7]`);
+    const pure = retrieveHistoryCandidates(query, [invalid]);
+    assert.deepEqual(pure, { status: 'ok', searched: 0, fullySearched: 0, clippedRecords: [], matched: 0, truncated: false, candidates: [] });
+    const rejected = fixture(new Map([[null, terminal([invalid])]]));
+    const scan = await scanHistoryCandidates(rejected.input);
+    assert.equal(scan.status, 'interrupted');
+    if (scan.status === 'interrupted') assert.equal(scan.reason, 'invalid-page');
+    assert.deepEqual(rejected.saved, []);
+  }
 });
 
 const full = (high: number) => Array.from({ length: limits.pageItems }, (_, i) => issue(high - i));

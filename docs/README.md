@@ -1,6 +1,6 @@
 # NightCrew · start here
 
-**Active release: [#1 — live issue triage and labeling](https://github.com/NeetigyaShah/nightshift/issues/1). Not yet qualified.** Build only this feature until a maintainer can use it independently and submit it. The label `ready-for-agent` means specified, not cleared to start out of order.
+**Active work: [#2 — duplicates and regressions](https://github.com/NeetigyaShah/nightshift/issues/2). Not live-qualified.** Read [the history operator guide](history.md) for the stacked integration on #16. Keep publication disabled until authorized. Issue #1 merged in #11; live proof remains in #5/#10.
 
 NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.
 
@@ -13,6 +13,8 @@ NightCrew is the submission. The target is a separate real repository we control
 3. Before declaring a release read [qualification](qualification.md). Attach proof to the issue. Update this page in the same change as a new decision, blocker, release or handoff.
 
 ## Current evidence and next move
+
+- Issue #2 integration builds on PR #16 (`8d93c9d`); the local review fixes are not part of that SHA. [History checks](history.md#independent-review-and-delivery) cover admission, regression records, evidence freshness, proof and delivery using local fixtures. Review the combined changes with Arnav before publishing a new head. Run the checks and Sonar on that head; no live acceptance claimed.
 
 - At `2ef805d` the TypeScript control plane has Omega jobs, persistence, nine discovery inputs and guarded publication. Detection is not completed remediation. The bundled Linux broker cannot yet execute the full model repair path. GitHub labels and comments for ordinary triage still need live proof.
 - Arnav's [pilot candidate](https://github.com/NeetigyaShah/nightshift/compare/2ef805d...40a4e4c) adds a no-write single-issue workflow, bounded inspection rounds, restart tests and a separate document-grounded config demo. It is not a live labeling release. Keep the evidence/recovery work; do not require the optional model endpoint or an operational patch worker just to classify an issue.

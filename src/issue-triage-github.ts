@@ -80,10 +80,18 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
     try { return (await pending).value; }
     catch (error) { if (historyToken === pending) historyToken = undefined; throw error; }
   }
-  async function readPages(path: string, perPage: number): Promise<unknown[]> {
+  async function checkedHistoryAccess(): Promise<string> {
+    if (!id(repositoryId) || !id(app.id) || !id(app.installationId) ||
+        !/^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(slug) || ['.', '..'].includes(slug.split('/')[1]!)) throw denied();
+    const auth = await historyAccess();
+    if (!isRepo(await api(prefix, auth))) throw denied();
+    return auth;
+  }
+  async function readPages(path: string, perPage: number, auth?: string): Promise<unknown[]> {
     const rows: unknown[] = [];
     for (let page = 1; page <= pageLimit; page++) {
-      const data = await read(`${path}${path.includes('?') ? '&' : '?'}per_page=${perPage}&page=${page}`, 4 * 1024 * 1024);
+      const pagePath = `${path}${path.includes('?') ? '&' : '?'}per_page=${perPage}&page=${page}`;
+      const data = auth ? await api(pagePath, auth, undefined, 4 * 1024 * 1024) : await read(pagePath, 4 * 1024 * 1024);
       if (!Array.isArray(data) || data.length > perPage) throw new TriageFault('unexpected-github-page');
       rows.push(...data);
       if (data.length < perPage) return rows;
@@ -113,13 +121,20 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
     /** Opt-in history read only. Never used by the default Issue #1 preflight or read token. */
     async historyPage(list: 'issues' | 'pulls', sort: 'created' | 'updated', page: number, perPage: number) {
       if ((list !== 'issues' && list !== 'pulls') || (sort !== 'created' && sort !== 'updated') || !id(page) ||
-          !Number.isSafeInteger(perPage) || perPage < 1 || perPage > 8 || !id(repositoryId) || !id(app.id) || !id(app.installationId) ||
-          !/^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(slug) || ['.', '..'].includes(slug.split('/')[1]!)) throw denied();
-      const auth = await historyAccess();
-      if (!isRepo(await api(prefix, auth))) throw denied();
+          !Number.isSafeInteger(perPage) || perPage < 1 || perPage > 8) throw denied();
+      const auth = await checkedHistoryAccess();
       const direction = sort === 'created' ? 'asc' : 'desc';
       return api(`${prefix}/${list}?state=all&sort=${sort}&direction=${direction}&per_page=${perPage}&page=${page}`, auth, undefined, 4 * 1024 * 1024);
     },
+    async historyPull(number: number): Promise<unknown> {
+      if (!id(number)) throw denied();
+      return api(`${prefix}/pulls/${number}`, await checkedHistoryAccess());
+    },
+    async historyComments(number: number): Promise<unknown[]> {
+      const path = `${issuePath(number)}/comments`;
+      return readPages(path, 8, await checkedHistoryAccess());
+    },
+    issueEvents: (number: number): Promise<unknown[]> => readPages(`${issuePath(number)}/events`, 30),
     labels: () => readPages(`${prefix}/labels`, 50),
     comments: (number: number) => readPages(`${issuePath(number)}/comments`, 30),
     git: (kind: 'commits' | 'trees' | 'blobs', sha: string) => read(gitPath(kind, sha)),
@@ -131,7 +146,7 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
       await api(`${issuePath(number)}/labels`, auth, { labels: [name] });
     },
     async postReply(number: number, reply: string, marker: string, beforeDispatch: () => Promise<() => void>): Promise<void> {
-      if (!settings.effects.reply || !settings.policy.allowReply || reply.length > 360 || /[\r\n<>]/.test(reply) || !/^<!-- nightcrew-triage-v1:[a-f0-9]{64} -->$/.test(marker)) throw denied();
+      if (!settings.effects.reply || !settings.policy.allowReply || reply.length > 360 || /[\r\n<>]/.test(reply) || !/^<!-- nightcrew-(?:triage|history)-v1:[a-f0-9]{64} -->$/.test(marker)) throw denied();
       const auth = await access(true);
       const assertOwned = await beforeDispatch();
       assertOwned();

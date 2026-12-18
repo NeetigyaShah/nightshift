@@ -14,6 +14,8 @@ import { TriageJournal, type Case, type EffectView } from './issue-triage-journa
 import { runDetective, runInvestigator } from './issue-triage.ts';
 import { applyIssueTriage } from './issue-triage-effects.ts';
 import { createHistoryRuntime } from './issue-history-runtime.ts';
+import { createHistoryFlow } from './issue-history-flow.ts';
+import { createHistoryAdmission } from './issue-history-admission.ts';
 
 /** In-process fixture seams, not operator configuration. CLI uses live transports only. */
 export type TriagePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; now?: () => number; fixtureState?: boolean;
@@ -60,7 +62,7 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
         const excerpts = await readPinnedExcerpts(remote, triage);
         lease.assert();
         journal.store.log('triage.preflight', { repository: slug, status: 'ready', labels: triage.effects.labels, replies: triage.effects.reply });
-        return { remote, worker: service.worker, excerpts };
+        return { remote, worker: service.worker, opinion: service.opinion, excerpts };
       } catch (error) {
         lease.assert();
         const reason = safeReason(error, 'triage-preflight-unavailable');
@@ -72,7 +74,19 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
         throw new TriageFault(reason);
       }
     })();
-    const { remote, worker, excerpts } = admission;
+    const { remote, worker, opinion, excerpts } = admission;
+    function readPacket(row: Case) {
+      const packet = journal.packet(row);
+      if (packet && packet.issue.revision === row.revision && packet.issue.number === row.number && packet.issue.url === row.url &&
+          packet.repository.id === triage.repositoryId && packet.repository.slug === slug && packet.commit === triage.commit &&
+          packet.providerRoute === triage.worker.route && hashTriage(packet.policy) ===
+            hashTriage({ version: triage.policy.version, labels: triage.policy.labels, allowReply: triage.policy.allowReply })) return packet;
+      return undefined;
+    }
+    const historyAdmission = triage.history?.review ? createHistoryAdmission(journal, triage.repositoryId, lease.assert,
+      async (role, prompt) => { await ports.assertPolicy?.(); lease.assert(); return opinion(role, prompt); }, readPacket) : undefined;
+    const reviewHistoryTick = createHistoryFlow({ journal, config: triage, slug, repoPath: config.repos[0]!.path, remote, opinion,
+      env, fetcher: ports.fetch, now, assertOwned: lease.assert, assertPolicy: ports.assertPolicy, afterDispatch: ports.afterDispatch });
     const dispatch = createWorkQueue({ eventStore: createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') }), leaseVisibilityMs: ttl });
     queue = dispatch;
     const sweep = createIssueSweep(journal);
@@ -114,11 +128,12 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
         throw new TriageFault('case-deferred');
       };
       try {
-        const packet = journal.packet(row);
-        if (!packet || packet.issue.revision !== row.revision || packet.issue.number !== row.number || packet.repository.id !== triage.repositoryId ||
-          packet.repository.slug !== slug || packet.commit !== triage.commit || packet.providerRoute !== triage.worker.route ||
-          hashTriage(packet.policy) !== hashTriage({ version: triage.policy.version, labels: triage.policy.labels, allowReply: triage.policy.allowReply })) {
-          throw new TriageFault('frozen-packet-mismatch');
+        const packet = readPacket(row);
+        if (!packet) throw new TriageFault('frozen-packet-mismatch');
+        const receipt = historyAdmission?.claim(row);
+        if (receipt && receipt.canonical !== row.id) {
+          historyAdmission!.settleFollower(row, packet, now(), assertOwned);
+          return;
         }
         const previous = journal.checkpoint(row);
         if (previous || row.detective || row.reviewed) { assertOwned(); journal.resumed(row); }
@@ -207,7 +222,10 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
         try {
           const { id, generation } = work.item.payload;
           const row = typeof id === 'string' ? journal.case(id) : undefined;
-          if (row && row.state !== 'done' && row.generation === generation && row.due <= now()) await execute(row, assertQueue);
+          if (row && row.state !== 'done' && row.generation === generation && row.due <= now()) {
+            if (historyAdmission && !historyAdmission.claim(row)) throw new TriageFault('history-admission-pending');
+            await execute(row, assertQueue);
+          }
           assertQueue();
           if (interrupted) dispatch.defer(work.leaseId, 'fixture interruption');
           else dispatch.complete(work.leaseId);
@@ -221,9 +239,27 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
       const fault = await poll();
       dispatch.expireLeases();
       const dead = new Set(dispatch.listDead().filter(job => job.kind === kind).map(job => job.idempotencyKey));
+      let comparisons = 8;
+      const takeComparison = () => {
+        if (!comparisons) return false;
+        comparisons--;
+        return true;
+      };
       for (const item of journal.pending(now())) {
         lease.assert();
         const key = `${item.id}:${item.generation}`;
+        if (historyAdmission) {
+          const row = journal.case(item.id)!;
+          const receipt = await historyAdmission.admit(row, takeComparison);
+          if (!receipt) continue;
+          if (receipt.canonical !== row.id) {
+            const packet = readPacket(row);
+            if (!packet) throw new TriageFault('frozen-packet-mismatch');
+            historyAdmission.settleFollower(row, packet, now(), lease.assert);
+            continue;
+          }
+          lease.assert();
+        }
         if (dead.has(key)) journal.settle(journal.case(item.id)!, now(), 'queue-recovery-limit');
         else dispatch.enqueue({ idempotencyKey: key, kind, maxAttempts: 4, payload: item });
       }
@@ -232,6 +268,7 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
       try { await Promise.all(Array.from({ length: config.concurrency ?? 2 }, () => consume())); }
       finally { await historyWork; }
       if (interrupted) throw new TriageFault('fixture-interrupted');
+      if (!fault) await reviewHistoryTick?.();
       if (once && fault) throw new TriageFault(fault);
       if (!once) await delay(config.intervalMs ?? 60_000);
     } while (!once);

@@ -16,8 +16,10 @@ type EffectsContext = {
 export async function applyIssueTriage(decision: TriageDecision, ctx: EffectsContext): Promise<EffectView[]> {
   const { journal, row, remote, config, slug, now, assertOwned } = ctx;
   const { repositoryId, policy, app } = config;
-  const effects: Effect[] = decision.labels.map(label => ({ key: `label:${label.value}`, label: label.value, group: label.group }));
-  if (decision.answer) effects.push({ key: 'reply', reply: decision.answer.value });
+  // A classification is not an independent history verdict.
+  const effects: Effect[] = decision.labels.filter(label => label.value.toLowerCase() !== 'duplicate')
+    .map(label => ({ key: `label:${label.value}`, label: label.value, group: label.group }));
+  if (decision.answer && !/\bduplicate\s+of\b/i.test(decision.answer.value)) effects.push({ key: 'reply', reply: decision.answer.value });
   if (!effects.length) return [];
   const binding = decision.binding;
   if (!binding || binding.repository.id !== repositoryId || binding.repository.slug !== slug || binding.issue !== row.number ||
