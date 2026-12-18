@@ -2,7 +2,7 @@
 
 **Active release: [#2 — duplicates, history and regressions](https://github.com/NeetigyaShah/nightshift/issues/2).** [#1 — triage and labeling](https://github.com/NeetigyaShah/nightshift/issues/1) merged to `main` in PR #11 (`8233cc0`); its live proof is carried by #5. Build only the active feature until a maintainer can use it independently. The label `ready-for-agent` means specified, not cleared to start out of order.
 
-New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md) and read the [Issue #1 retrospective](retro-issue-1.md).
+New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
 NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.
 
