@@ -8,6 +8,8 @@ import { hashTriage, validateTriageConfig } from './issue-triage-config.ts';
 import { TriageFault } from './issue-triage-http.ts';
 import { triageReport, type TriagePorts } from './issue-triage-runtime.ts';
 import { Store, redact } from './store.ts';
+import { readPilotOutcome } from './pilot-outcome.ts';
+import { applyManualHandoff } from './pilot-handoff.ts';
 import { operatorStateDirectory, trustedStateDirectory } from './state-path.ts';
 import type { Command, Config, Kind } from './types.ts';
 
@@ -81,6 +83,27 @@ async function readConfig(file: string, stateDirectory: (value: string) => strin
 export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; print?: (line: string) => void } = {}): Promise<void> {
   const print = options.print ?? console.log;
   const [action, ...flags] = args;
+  if (action === 'pilot-handoff') {
+    const [kind, ...rest] = flags;
+    const keys = kind === 'approve' ? ['config', 'scenario', 'base', 'baseline'] :
+      kind === 'record' ? ['config', 'handoff', 'base', 'candidate'] :
+      kind === 'withdraw' ? ['config', 'handoff'] : [];
+    const values: Record<string, string> = {};
+    const usage = () => new Error('Use pilot-handoff approve, record or withdraw with exactly its documented options');
+    if (!keys.length || rest.length !== 2 * keys.length) throw usage();
+    for (let i = 0; i < rest.length; i += 2) {
+      const name = rest[i]!.slice(2), value = rest[i + 1];
+      if (!rest[i]!.startsWith('--') || !keys.includes(name) || Object.hasOwn(values, name) || !value || value.startsWith('--')) throw usage();
+      values[name] = value;
+    }
+    const config = await loadConfig(values.config!);
+    const { base, scenario, baseline, handoff, candidate } = values;
+    if (kind === 'record' && process.stdin.isTTY) throw new Error('Supply the reviewed Tirion result-json on standard input');
+    const status = await applyManualHandoff(config, kind === 'approve' ? { kind, base, scenario, baseline } :
+      kind === 'record' ? { kind, base, handoff, candidate, result: process.stdin } : { kind: 'withdraw', handoff });
+    print(redact({ event: 'pilot.manual-handoff', ...status }));
+    return;
+  }
   if (action === 'local-triage') {
     const { values } = parseArgs({ args: flags, options: {
       snapshot: { type: 'string' }, 'state-dir': { type: 'string' }, doc: { type: 'string', multiple: true }, 'pause-after-detective': { type: 'boolean' },
@@ -95,7 +118,7 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     if (note) print(JSON.parse(redact(note)));
     return;
   }
-  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | local-triage --snapshot PATH --state-dir DIRECTORY');
+  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
   let file: string | undefined;
   let once = false;
   for (let i = 0; i < flags.length; i++) {
@@ -124,6 +147,11 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
   const time = new Date().toISOString();
   if (config.triage) {
     print(redact({ time, event: 'morning.report', ...triageReport(config, options.triagePorts?.fixtureState) }));
+    return;
+  }
+  if (config.pilot) {
+    const project = config.repos.find(repo => repo.slug.toLowerCase() === config.pilot!.repo.toLowerCase())?.sonarProject;
+    print(redact({ time, event: 'morning.report', pilot: readPilotOutcome(config.stateDir, config.pilot, project) }));
     return;
   }
   const store = new Store(config.stateDir);

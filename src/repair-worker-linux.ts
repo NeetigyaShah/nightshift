@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { openBroker, type Gateway } from './triage-worker-broker.ts';
 
 const hex = /^[a-f0-9]{64}(?![\s\S])/;
+const evidenceRef = /^sha256:[a-f0-9]{64}(?![\s\S])/;
 const sha = /^[a-f0-9]{40}(?![\s\S])/;
 const session = /^sess_[a-zA-Z0-9_-]{4,100}(?![\s\S])/;
 const label = 'io.nightcrew.worker=repair-v1';
@@ -123,9 +124,9 @@ export function vortexEvidence(value: unknown, expected: { nonce: string; bind: 
   const o = obj(value);
   exact(o, ['protocol', 'nonce', 'repo', 'issue', 'base', 'project', 'status', 'evidenceRef', ...(diffSha256 ? ['diffSha256'] : [])]);
   if (o.protocol !== PROOF || o.nonce !== nonce || o.repo !== bind.repo || o.issue !== bind.issue || o.base !== bind.base || o.project !== bind.project ||
-      o.status !== (diffSha256 ? 'passed' : 'ready') || !matches(o.evidenceRef, /^sha256:[a-f0-9]{64}(?![\s\S])/) ||
+      o.status !== (diffSha256 ? 'passed' : 'ready') || !matches(o.evidenceRef, evidenceRef) ||
       (diffSha256 && (!hex.test(diffSha256) || o.diffSha256 !== diffSha256))) throw Error('Vortex proof missing or not bound to the requested project and content');
-  return { project: bind.project, ...(diffSha256 ? { diffSha256, status: 'passed' as const } : { status: 'ready' as const }) };
+  return { project: bind.project, evidenceRef: o.evidenceRef, ...(diffSha256 ? { diffSha256, status: 'passed' as const } : { status: 'ready' as const }) };
 }
 
 async function getVortex(url: URL, secret: string, bind: Binding, patch?: string) {
@@ -155,30 +156,46 @@ export type Command = (file: string, argv: string[], cwd: string, input?: string
 export type Launch = (name: string, role: Exclude<Role, 'reconcile'>, input: string, prepared?: (id: string) => Promise<void>) => Promise<ReturnType<typeof terminalResult>>;
 
 type BuildReceipt = { session_id: string; outcome: { status: string }; exit_classification: string;
-  vortex: { project: string; diffSha256: string; status: 'passed' } };
-type Intent = { version: 1; identity: string; name: string; id?: string; completed?: BuildReceipt };
+  vortex: { project: string; diffSha256: string; status: 'passed'; evidenceRef: string } };
+type Postimage = { path: string; digest: string; bytes: number };
+type PreparedPatch = { receipt: BuildReceipt; files: Postimage[] };
+type Intent = { version: 1; identity: string; name: string; id?: string; prepared?: PreparedPatch; completed?: BuildReceipt };
 const enoent = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT';
-async function durable(file: string, intent: Intent, replace: boolean) {
-  const tmp = replace ? file + '.' + randomUUID() : file;
-  const out = await open(tmp, 'wx', 0o600);
-  try { await out.writeFile(JSON.stringify(intent)); await out.sync(); } finally { await out.close(); }
-  if (replace) await rename(tmp, file);
-  // Linux production needs the rename/directory entry to survive process/host failure.
+const statIfPresent = (file: string) => lstat(file).catch(e => { if (enoent(e)) return undefined; throw e; });
+async function syncParent(file: string) {
   if (process.platform === 'linux') {
     const dir = await open(dirname(file), 'r');
     try { await dir.sync(); } finally { await dir.close(); }
   }
 }
+async function durable(file: string, record: object, replace: boolean) {
+  const tmp = file + '.' + randomUUID();
+  const out = await open(tmp, 'wx', 0o600);
+  try {
+    try { await out.writeFile(JSON.stringify(record)); await out.sync(); } finally { await out.close(); }
+    if (replace) await rename(tmp, file);
+    else await link(tmp, file); // Atomic first publication without overwriting an existing owner or attempt.
+  } finally { await rm(tmp, { force: true }); }
+  await syncParent(file);
+}
+async function readRecord(file: string, limit: number) {
+  const stat = await statIfPresent(file);
+  if (!stat) return undefined;
+  if (!stat.isFile() || stat.nlink !== 1 || (process.platform === 'linux' && (stat.uid !== process.getuid!() || (stat.mode & 0o077))) || stat.size > limit) {
+    throw Error('Invalid worker journal');
+  }
+  return obj(JSON.parse(await readFile(file, 'utf8')));
+}
 
 export function attemptJournal(file: string, identity: string) {
   const load = async (): Promise<Intent | undefined> => {
-    const stat = await lstat(file).catch(e => { if (enoent(e)) return undefined; throw e; });
-    if (!stat) return undefined;
-    if (!stat.isFile() || stat.nlink !== 1 || (process.platform === 'linux' && (stat.uid !== process.getuid!() || (stat.mode & 0o077))) || stat.size > 4096) throw Error('Invalid worker journal');
-    const intent = obj(JSON.parse(await readFile(file, 'utf8')));
-    fields(intent, ['version', 'identity', 'name', 'id', 'completed']);
+    const intent = await readRecord(file, 16 * 1024);
+    if (!intent) return undefined;
+    fields(intent, ['version', 'identity', 'name', 'id', 'prepared', 'completed']);
     if (intent.version !== 1 || intent.identity !== identity || !matches(intent.name, namePattern) ||
-        (intent.id !== undefined && !matches(intent.id, hex)) || (intent.completed !== undefined && !intent.id)) throw Error('Mismatched worker attempt journal');
+        (intent.id !== undefined && !matches(intent.id, hex)) ||
+        ((intent.prepared !== undefined || intent.completed !== undefined) && !intent.id) ||
+        (intent.prepared !== undefined && intent.completed !== undefined)) throw Error('Mismatched worker attempt journal');
     return intent as Intent;
   };
   return { load, async start() {
@@ -188,22 +205,64 @@ export function attemptJournal(file: string, identity: string) {
       if (!hex.test(id) || entry.id) throw Error('Invalid container identity');
       entry.id = id;
       await durable(file, entry, true);
-    }, async complete(result: BuildReceipt) {
-      if (!entry.id || entry.completed) throw Error('Worker attempt has no prepared container');
-      entry.completed = result;
+    }, async preparePatch(receipt: BuildReceipt, edits: Edit[]) {
+      if (!entry.id || entry.prepared || entry.completed) throw Error('Worker attempt cannot prepare a patch');
+      entry.prepared = { receipt, files: edits.map(({ path, content }) => ({ path, digest: hashText(content), bytes: Buffer.byteLength(content) })) };
+      await durable(file, entry, true);
+    }, async complete() {
+      if (!entry.prepared || entry.completed) throw Error('Worker attempt has no prepared patch');
+      entry.completed = entry.prepared.receipt;
+      delete entry.prepared;
       await durable(file, entry, true);
     } };
   } };
 }
 
-export async function reconcileAttempt(journal: ReturnType<typeof attemptJournal>, stop: (name: string, id?: string) => Promise<void>) {
+function validReceipt(value: unknown, project: string): BuildReceipt {
+  const receipt = obj(value), outcome = obj(receipt.outcome), vortex = obj(receipt.vortex);
+  exact(receipt, ['session_id', 'outcome', 'exit_classification', 'vortex']);
+  exact(outcome, ['status']);
+  exact(vortex, ['status', 'project', 'diffSha256', 'evidenceRef']);
+  if (!matches(receipt.session_id, session) || outcome.status !== 'completed' || receipt.exit_classification !== 'success' ||
+      vortex.status !== 'passed' || vortex.project !== project || !matches(vortex.diffSha256, hex) || !matches(vortex.evidenceRef, evidenceRef)) {
+    throw Error('Invalid durable worker result');
+  }
+  return receipt as BuildReceipt;
+}
+
+async function checkPostimages(worktree: string, scope: string[], value: unknown) {
+  if (!Array.isArray(value) || !value.length || value.length > scope.length) throw Error('Invalid prepared patch paths');
+  if (!isAbsolute(worktree) || await realpath(worktree) !== worktree) throw Error('Invalid prepared patch checkout');
+  const seen = new Set<string>();
+  let total = 0;
+  for (const item of value) {
+    const file = obj(item);
+    exact(file, ['path', 'digest', 'bytes']);
+    const { path, digest, bytes } = file;
+    if (typeof path !== 'string' || !editable(path) || !scope.includes(path) || seen.has(path) || !matches(digest, hex) ||
+        typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0 || (total += bytes) > 64 * 1024) throw Error('Invalid prepared patch postimage');
+    seen.add(path);
+    const dest = join(worktree, path), stat = await statIfPresent(dest);
+    if (!stat?.isFile() || stat.nlink !== 1 || stat.size !== bytes || (stat.mode & 0o111) !== 0 && process.platform !== 'win32' ||
+        await realpath(dest) !== dest || createHash('sha256').update(await readFile(dest)).digest('hex') !== digest) {
+      throw Error('Prepared patch was not fully applied; no second edit');
+    }
+  }
+}
+
+export async function reconcileAttempt(journal: ReturnType<typeof attemptJournal>, stop: (name: string, id?: string) => Promise<void>,
+    bind: Binding, worktree: string) {
   const entry = await journal.load();
   if (!entry) throw Error('No durable worker dispatch; repair needs operator reconciliation');
   await stop(entry.name, entry.id);
-  if (!entry.completed) throw Error('Incomplete repair held after container reconciliation; no second edit');
-  const receipt = entry.completed;
-  if (!matches(receipt.session_id, session) || receipt.outcome?.status !== 'completed' || receipt.exit_classification !== 'success' ||
-      receipt.vortex?.status !== 'passed' || !matches(receipt.vortex.diffSha256, hex)) throw Error('Invalid durable worker result');
+  if (entry.completed !== undefined) return validReceipt(entry.completed, bind.project);
+  if (entry.prepared === undefined) throw Error('Incomplete repair held after container reconciliation; no second edit');
+  const prepared = obj(entry.prepared);
+  exact(prepared, ['receipt', 'files']);
+  const receipt = validReceipt(prepared.receipt, bind.project);
+  // Only return the original proof when all intended replacements reached disk.
+  // The caller must still verify the entire actual Git diff before committing.
+  await checkPostimages(worktree, bind.scope, prepared.files);
   return receipt;
 }
 
@@ -362,9 +421,8 @@ export async function dispatchWorker(request: WorkerRequest, bind: Binding, cont
     vortex: (patch?: string) => Promise<ReturnType<typeof vortexEvidence>>, settingsDigest: string) {
   const attempt = request.journal && attemptJournal(request.journal, hashText(JSON.stringify({ bind, worktree: request.worktree, key: request.key, settingsDigest })));
   if (request.role === 'reconcile') {
-    if (!attempt) throw Error('No repair attempt identity');
-    const receipt = await reconcileAttempt(attempt, runtime.stop);
-    if (receipt.vortex.project !== bind.project) throw Error('Recovered Vortex project mismatch');
+    if (!attempt || !request.worktree) throw Error('No repair attempt identity');
+    const receipt = await reconcileAttempt(attempt, runtime.stop, bind, request.worktree);
     return { completed: receipt, worktree: request.worktree, key: request.key };
   }
   const name = () => 'nc-repair-' + randomUUID();
@@ -391,14 +449,17 @@ export async function dispatchWorker(request: WorkerRequest, bind: Binding, cont
   if (capability.status !== 'ready' || capability.project !== bind.project) throw Error('Vortex project not ready');
   const dispatch = await attempt.start();
   const output = await runtime.launch(dispatch.name, 'build', input, dispatch.prepared);
-  const staged = await contents.stage(buildEdits(output.structured_output, bind.scope));
+  const edits = buildEdits(output.structured_output, bind.scope);
+  const staged = await contents.stage(edits);
   try {
     const proof = await vortex(staged.patch);
-    if (proof.status !== 'passed' || proof.project !== bind.project || proof.diffSha256 !== hashText(staged.patch)) throw Error('No exact patch Vortex proof');
+    if (proof.status !== 'passed' || proof.project !== bind.project || proof.diffSha256 !== hashText(staged.patch) ||
+        !matches(proof.evidenceRef, evidenceRef)) throw Error('No exact patch Vortex proof');
+    const receipt = validReceipt({ session_id: output.session_id, outcome: output.outcome, exit_classification: output.exit_classification,
+      vortex: { status: 'passed', project: proof.project, diffSha256: proof.diffSha256, evidenceRef: proof.evidenceRef } }, bind.project);
+    await dispatch.preparePatch(receipt, edits);
     await staged.apply();
-    const receipt: BuildReceipt = { session_id: output.session_id, outcome: output.outcome, exit_classification: output.exit_classification,
-      vortex: { status: 'passed', project: proof.project, diffSha256: proof.diffSha256 } };
-    await dispatch.complete(receipt);
+    await dispatch.complete();
     return receipt;
   } finally { await staged.discard(); }
 }

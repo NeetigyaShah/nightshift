@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile, realpath, lstat, rm, rename } from 'node:fs/promises';
-import { resolve, relative, isAbsolute, join } from 'node:path';
+import { mkdir, mkdtemp, readFile, writeFile, realpath, lstat, rm, rmdir, rename } from 'node:fs/promises';
+import { resolve, relative, isAbsolute, join, dirname } from 'node:path';
+import { withRepairLock } from './repair-lock.ts';
 import type { Config, RepoConfig, Signal, History, Repair, Command, RepairAttempt } from './types.ts';
 import { admittedBaseline, observation, pilotEvidenceText, pilotRejectionFeedback, pilotScenario, type PilotAssessment, type PilotScenario, type PilotVerification, type ScenarioObservation } from './pilot.ts';
 import type { Assessment } from './types.ts';
@@ -21,14 +22,17 @@ type Policy = {
   repos: Record<string, { path: string; base: string; paths: string[];
     consent: string; regression: Command; checks: Command[];
     historicalGood?: string; suspectLimit?: number; duplicates?: { reportDigest: string; canonicalDigest: string; rootCause: string; evidence: string }[]; uiPaths: string[]; routes: string[];
-    browser?: Command; nonUiReason?: string }>;
+    browser?: Command; nonUiReason?: string; regressionTestPaths?: string[] }>;
 };
 type Receipt = { protocol: 'nightcrew-v1'; isolated: true; network: 'denied';
   secrets: 'none'; production: 'denied'; treeStopped: true; code: number;
   stdout: string; stderr: string; result?: unknown };
 type Verdict = { disposition: Assessment['disposition']; reason: string;
   rootCause: string; evidence: string[]; canonicalIssue?: number; fixRef?: string; approved?: boolean; axes?: string[] };
-const SHA = /^[a-f0-9]{40}$/;
+const SHA = /^[a-f0-9]{40}(?![\s\S])/;
+const HEX = /^[a-f0-9]{64}(?![\s\S])/;
+const EVIDENCE_REF = /^sha256:[a-f0-9]{64}(?![\s\S])/;
+const PATCH_FLAGS = ['--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames'];
 const LIMIT = 128 * 1024;
 const READ_TOOLS = ['definition_search', 'reference_search', 'symbol_overview',
   'code_body_search', 'read_slice', 'grep', 'glob', 'repo_map'];
@@ -53,7 +57,7 @@ function strings(x: unknown): string[] {
   return x.map(text);
 }
 function safePath(p: string): boolean {
-  return !!p && !isAbsolute(p) && !p.includes('\\') && !p.split('/').some(s =>
+  return !!p && !isAbsolute(p) && !/[\\\0]/.test(p) && !p.split('/').some(s =>
     !s || s === '.' || s === '..' || /^(\.git|\.tirion|\.agents|\.omega|\.env.*|.*\.(pem|key|p12)|credentials.*)$/i.test(s));
 }
 function inScope(p: string, scope: string[]): boolean {
@@ -70,7 +74,17 @@ function command(x: unknown): Command {
   return { file, args, timeoutMs };
 }
 function same(a: unknown, b: unknown): boolean { return JSON.stringify(a) === JSON.stringify(b); }
-function digest(x: unknown): string { return createHash('sha256').update(JSON.stringify(x)).digest('hex'); }
+function hash(value: string | Buffer): string { return createHash('sha256').update(value).digest('hex'); }
+function digest(x: unknown): string { return hash(JSON.stringify(x)); }
+
+export function regressionTestScope(value: unknown, scope: string[], bundled: boolean): string[] {
+  if (value === undefined && !bundled) return [];
+  const paths = strings(value);
+  if (!paths.length || new Set(paths).size !== paths.length ||
+      !paths.every(path => safePath(path) && scope.includes(path)) ||
+      !scope.some(path => !paths.includes(path))) throw new Error('Regression test paths must be an exact, proper subset of repair scope');
+  return paths;
+}
 async function policy(config: Config, repo: RepoConfig) {
   if (!config.repos.some(r => r.slug === repo.slug && resolve(r.path) === resolve(repo.path))) throw new Error('Repository not authorized');
   if (process.platform !== 'linux') throw new Error('Linux required; no fallback');
@@ -84,7 +98,7 @@ async function policy(config: Config, repo: RepoConfig) {
   if (raw.protocol !== 'nightcrew-v1' || raw.localProof !== true || !isAbsolute(text(raw.broker))) throw new Error('Local sandbox preflight not configured');
   const p = raw as unknown as Policy;
   const r = object(object(p.repos)[repo.slug]) as unknown as Policy['repos'][string];
-  if (Object.keys(r).some(k => !['path', 'base', 'paths', 'consent', 'regression', 'checks', 'historicalGood', 'suspectLimit', 'duplicates', 'uiPaths', 'routes', 'browser', 'nonUiReason'].includes(k))) throw new Error('Unknown repository policy field');
+  if (Object.keys(r).some(k => !['path', 'base', 'paths', 'consent', 'regression', 'checks', 'historicalGood', 'suspectLimit', 'duplicates', 'uiPaths', 'routes', 'browser', 'nonUiReason', 'regressionTestPaths'].includes(k))) throw new Error('Unknown repository policy field');
   p.stateDir = await realpath(config.stateDir); p.repoSlug = repo.slug;
   if (r.suspectLimit !== undefined && (!Number.isInteger(r.suspectLimit) || r.suspectLimit < 1 || r.suspectLimit > 100)) throw new Error('Invalid investigation bound');
   if (r.duplicates !== undefined) {
@@ -97,12 +111,14 @@ async function policy(config: Config, repo: RepoConfig) {
   if (await realpath(r.path) !== await realpath(repo.path) || !SHA.test(r.base)) throw new Error('Policy repository/base mismatch');
   strings(r.paths).forEach(v => { if (!safePath(v)) throw new Error('Unsafe allowed path'); });
   if (!r.paths.length || !repo.allowedPaths?.length || !r.paths.every(v => inScope(v, repo.allowedPaths!))) throw new Error('Missing bounded repair scope');
+  regressionTestScope(r.regressionTestPaths, r.paths, p.repairWorker !== undefined);
   text(r.consent); // Authenticated operator policy, not report text.
   command(r.regression);
   if (!same(r.regression, repo.repro) || !same(r.checks, repo.checks) || !r.checks.length) throw new Error('Trusted repro/check configuration mismatch');
   r.checks.forEach(command);
   strings(r.uiPaths).forEach(v => { if (!safePath(v)) throw new Error('Unsafe UI path'); });
   strings(r.routes).forEach(v => { if (!v.startsWith('/') || v.startsWith('//') || /[\\\\\s#]/.test(v)) throw new Error('Exact local route required'); });
+  if (new Set(r.routes).size !== r.routes.length) throw new Error('Duplicate browser routes');
   if (!same(r.uiPaths, repo.uiPaths ?? [])) throw new Error('UI scope must be explicit, including shared components');
   if (r.browser && !same(r.browser, repo.browser?.command)) throw new Error('Browser driver mismatch');
   if (r.routes.length && (!r.browser || !same(r.routes, repo.browser?.routes))) throw new Error('Missing trusted per-route browser proof');
@@ -110,11 +126,11 @@ async function policy(config: Config, repo: RepoConfig) {
   if (!r.uiPaths.length) text(r.nonUiReason);
   return { p, r };
 }
-async function run(file: string, args: string[], cwd: string, input = '', timeout = 120000): Promise<{code: number; stdout: string; stderr: string}> {
+async function run(file: string, args: string[], cwd: string, input = '', timeout = 120000, index?: string): Promise<{code: number; stdout: string; stderr: string}> {
   return await new Promise((accept, reject) => {
     // Deliberately no PATH, HOME, tokens, proxy configuration or personal profiles.
     if (process.platform !== 'linux') { reject(new Error('Linux required')); return; }
-    const child = spawn(file, args, { cwd, shell: false, detached: true, env: { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(file, args, { cwd, shell: false, detached: true, env: { LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', ...(index ? { GIT_INDEX_FILE: index } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let bytes = 0, failed = false;
     const stop = () => { failed = true; if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* close required */ } } };
@@ -135,9 +151,9 @@ async function run(file: string, args: string[], cwd: string, input = '', timeou
     child.stdin.end(input);
   });
 }
-async function git(root: string, args: string[]): Promise<string> {
+async function git(root: string, args: string[], input = '', index?: string): Promise<string> {
   const out = await run('/usr/bin/git',
-    ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false', ...args], root);
+    ['--literal-pathspecs', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false', ...args], root, input, 120000, index);
   if (out.code !== 0) throw new Error('Git operation failed: ' + args[0]);
   return out.stdout;
 }
@@ -468,9 +484,9 @@ export async function repair(config: Config, repo: RepoConfig, signal: Signal, h
   const rejected = spec && attempt?.previous && pilotRejectionFeedback(attempt.previous.verification, spec, attempt.previous.candidate.sha);
   const attemptId = attempt ? `${caseId}-r${attempt.number}` : caseId;
   const worktree = join(root, 'case-' + attemptId);
-  const lock = join(root, 'case-' + attemptId + '.lock');
-  await mkdir(lock); // Stale lock requires explicit orphan-process reconciliation.
-  try {
+  // A kernel lock dies with its owner, so a crashed control plane cannot strand the case.
+  // The checkpoint and worker journal, not the lock, decide whether an attempt can resume.
+  return await withRepairLock(join(root, 'case-' + attemptId + '.flock'), async () => {
     const checkpoint = join(root, 'case-' + attemptId + '.json');
     let prior: Record<string, unknown> | undefined;
     try { prior = object(JSON.parse(await readFile(checkpoint, 'utf8'))); }
@@ -483,7 +499,8 @@ export async function repair(config: Config, repo: RepoConfig, signal: Signal, h
       const result = object(value);
       if (!repo.sonarProject || result.project !== repo.sonarProject || result.status !== 'passed' ||
           typeof result.diffSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(result.diffSha256)) throw new Error('Missing passing Tirion Vortex analysis for the pilot');
-      return { project: repo.sonarProject, diffSha256: result.diffSha256, status: 'passed' as const };
+      if (typeof result.evidenceRef !== 'string' || !EVIDENCE_REF.test(result.evidenceRef)) throw new Error('Missing Vortex evidence reference for the pilot');
+      return { project: repo.sonarProject, diffSha256: result.diffSha256, status: 'passed' as const, evidenceRef: result.evidenceRef };
     };
     const bindVortex = async (value: unknown, sha: string): Promise<Repair['vortex']> => {
       if (!config.pilot) return undefined;
@@ -580,7 +597,7 @@ export async function repair(config: Config, repo: RepoConfig, signal: Signal, h
     }
     await git(worktree, ['-c', 'user.name=NightCrew', '-c', 'user.email=nightcrew@localhost', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Fix authorized regression']);
     return await saveCandidate((await git(worktree, ['rev-parse', 'HEAD'])).trim());
-  } finally { await rm(lock, { recursive: true }); }
+  });
 }
 
 export async function verify(config: Config, repo: RepoConfig, signal: Signal, assessment: PilotAssessment, candidate: Repair, approved?: PilotScenario): Promise<PilotVerification> {
@@ -618,7 +635,8 @@ export async function verify(config: Config, repo: RepoConfig, signal: Signal, a
     if (spec) {
       const vortex = candidate.vortex;
       if (!vortex || !same(checkpoint.vortex, vortex) || vortex.candidate !== candidate.sha || vortex.status !== 'passed' ||
-          vortex.project !== repo.sonarProject || await patchDigest(fresh, candidate.base, candidate.sha) !== vortex.diffSha256) {
+          vortex.project !== repo.sonarProject || !EVIDENCE_REF.test(vortex.evidenceRef) ||
+          await patchDigest(fresh, candidate.base, candidate.sha) !== vortex.diffSha256) {
         throw new Error('Inspector could not bind Vortex to the exact candidate');
       }
       regression = await checkPilotScenario(config, repo, p, r, fresh, candidate.sha, spec);

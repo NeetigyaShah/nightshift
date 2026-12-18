@@ -9,6 +9,7 @@ import { test as nodeTest } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createWorkQueue, createWorkQueueSqliteEventStore } from '@future-agi/omega-core';
 import { run, type Services } from '../src/crew.ts';
+import { readPilotOutcome } from '../src/pilot-outcome.ts';
 import { readPilotScenarioReceipt, requireApprovedScenario } from '../src/repair.ts';
 import { Store, signalKey } from '../src/store.ts';
 import { pilotEvidenceText, pilotRejectionFeedback, pilotVersion, type PilotScenario, type PilotVerification, type ScenarioObservation } from '../src/pilot.ts';
@@ -259,6 +260,10 @@ test('pilot evidence redacts credentials and retains ordinary URLs, headers and 
     'GET HTTP://[redacted]@api.local:8080/seats failed; see https://api.local:8080/status');
   assert.equal(pilotEvidenceText('Bearer sample-value; Basic Zml4dHVyZQ==\npassword=sample-value'), 'Bearer [redacted] Basic [redacted] password=[redacted]');
   assert.equal(pilotEvidenceText('https://malformedhttps://sample:private@api.local'), 'https://malformedhttps://[redacted]@api.local');
+  const credentials = 'HTTP://fixture-token@api.local https://:fixture-pass@api.local https://fixture-user:@api.local https://@api.local https://fixture@fixture@api.local';
+  assert.equal(pilotEvidenceText(credentials), 'HTTP://[redacted]@api.local ' + 'https://[redacted]@api.local '.repeat(4).trimEnd());
+  const ordinary = 'https://api.local/u@local http://api.local:8080?email=u@local https://api.local#u@local';
+  assert.equal(pilotEvidenceText(ordinary), ordinary);
   const malformed = 'seat count mismatch; http://fixture:' + ':value'.repeat(50_000);
   assert.equal(pilotEvidenceText(malformed), malformed.slice(0, 1500));
   const repeated = 'http://fixture:unfinished/'.repeat(50_000);
@@ -306,7 +311,8 @@ async function pilotFixture(root?: string, now?: () => number) {
     attempts.push(attempt);
     const sha = 'b'.repeat(39) + attempt.number;
     const candidate = { base: 'a'.repeat(40), sha, worktree: join(repo.path, String(attempt.number)),
-      vortex: { project: 'fixture', candidate: sha, diffSha256: 'c'.repeat(64), status: 'passed' as const } };
+      vortex: { project: 'fixture', candidate: sha, diffSha256: 'c'.repeat(64), status: 'passed' as const,
+        evidenceRef: 'sha256:' + createHash('sha256').update(sha).digest('hex') } };
     candidates.push(candidate);
     return candidate;
   };
@@ -322,12 +328,18 @@ async function pilotFixture(root?: string, now?: () => number) {
 test('pilot limits intake to one issue and passes independent rejection to the next repair', async () => {
   const { f, selected, id, attempts, candidates } = await pilotFixture();
   const inspected: string[] = [];
+  const retryReason = 'Fixture assertion failed at HTTP://retry-reason-sample@api.local';
+  const rationale = 'Reserved seat still counted at https://:retry-rationale-sample@api.local';
+  const failure = 'Actual failure at https://retry-failure-sample:@api.local';
+  const intermediate = Array.from({ length: 30 }, (_, i) => `fixture check ${i}`);
+  const expectedEvidence = [browserNotApplicable, 'Reserved seat still counted at https://[redacted]@api.local',
+    ...intermediate.slice(0, 10), ...intermediate.slice(-11), 'Actual failure at https://[redacted]@api.local'];
   f.services.verify = async (_config, _repo, _signal, a, candidate, approved) => {
     assert.deepEqual(approved, seatsScenario);
     assert.equal(a.baseline?.outcome, 'assertion-failed');
     inspected.push(candidate.sha);
     return inspected.length === 1
-      ? { passed: false, retryable: true, reason: 'Fixture assertion failed', evidence: [browserNotApplicable, 'reserved seat still counted'], regression: seatsObservation(candidate.sha, oldSeats) }
+      ? { passed: false, retryable: true, reason: retryReason, evidence: [browserNotApplicable, rationale, ...intermediate, failure], regression: seatsObservation(candidate.sha, oldSeats) }
       : { passed: true, reason: 'Fixture assertion passed', evidence: [browserNotApplicable, 'GET https://sample:private@api.local/seats',
         'x'.repeat(1600), ...Array.from({ length: 30 }, (_, i) => `fixture check ${i}`)], regression: seatsObservation(candidate.sha, fixedSeats) };
   };
@@ -337,7 +349,10 @@ test('pilot limits intake to one issue and passes independent rejection to the n
     assert.deepEqual(f.calls.assess, [selected.id]);
     assert.deepEqual(attempts.map(attempt => attempt.number), [1, 2]);
     assert.equal(attempts[1]?.previous?.candidate.sha, candidates[0]?.sha);
-    assert.equal(attempts[1]?.previous?.verification.reason, 'Fixture assertion failed');
+    const previous = attempts[1]!.previous!;
+    assert.equal(previous.verification.reason, 'Fixture assertion failed at HTTP://[redacted]@api.local');
+    assert.deepEqual(previous.verification.evidence, expectedEvidence);
+    assert.deepEqual(pilotRejectionFeedback(previous.verification, seatsScenario, previous.candidate.sha).evidence, expectedEvidence);
     assert.deepEqual(f.store.output(id(), 'verification-1'), attempts[1]?.previous?.verification);
     assert.deepEqual(inspected, candidates.map(candidate => candidate.sha));
     assert.equal(f.store.checkpoint(id())?.phase, 'finished');
@@ -356,17 +371,30 @@ test('pilot limits intake to one issue and passes independent rejection to the n
     const rows = f.store.report() as { event: string; detail: string }[];
     const report = JSON.parse(rows.find(row => row.event === 'case.finished')!.detail);
     assert.equal(report.outcome, 'verified');
+    assert.equal(report.disposition, 'repair');
     assert.equal(report.proofVersion, pilotVersion);
     assert.equal(report.sonarQualityGate, 'not-run');
     assert.deepEqual(report.baseline, handover.baseline);
     assert.deepEqual(report.attempts.map((attempt: { regression: ScenarioObservation }) => attempt.regression), [handover.rejected, handover.verified]);
     assert.deepEqual(report.attempts.map((attempt: { outcome: string }) => attempt.outcome), ['fix-rejected', 'verified']);
-    assert.equal(report.attempts[0].evidence[0], browserNotApplicable);
+    assert.deepEqual(report.attempts[0].evidence, expectedEvidence);
+    assert.deepEqual(report.attempts.map((attempt: { vortex: Repair['vortex'] }) => attempt.vortex), candidates.map(candidate => candidate.vortex));
+    assert.doesNotMatch(JSON.stringify(rows), /retry-(?:reason|rationale|failure)-sample/);
+    assert.doesNotMatch(JSON.stringify(f.store.output(id(), 'publication')), /retry-(?:reason|rationale|failure)-sample/);
+    assert.deepEqual(f.store.output<PilotVerification>(id(), 'verification-1')?.evidence, expectedEvidence);
     assert.deepEqual(report.attempts[1].evidence.slice(0, 2), [browserNotApplicable, 'GET https://[redacted]@api.local/seats']);
     assert.equal(report.attempts[1].evidence[2].length, 1500);
     assert.equal(report.attempts[1].evidence.length, 24);
     assert.doesNotMatch(JSON.stringify(rows), /sample:private/);
     assert.doesNotMatch(JSON.stringify(rows), new RegExp(privateRunnerOutput));
+    const readOutcome = () => readPilotOutcome(f.config.stateDir, f.config.pilot!, f.config.repos[0]!.sonarProject);
+    const outcome = readOutcome();
+    assert.equal(outcome.outcome, 'local-inspection-recorded');
+    assert.doesNotMatch(JSON.stringify(outcome), /retry-(?:reason|rationale|failure)-sample/);
+    const publication = f.store.output<{ attempts: { vortex: NonNullable<Repair['vortex']> }[] }>(id(), 'publication')!;
+    publication.attempts[0]!.vortex.evidenceRef = candidates[1]!.vortex!.evidenceRef;
+    f.store.save(id(), 'publication', publication);
+    assert.equal(readOutcome().outcome, 'inconsistent-receipts');
   } finally { await f.cleanup(); }
 });
 

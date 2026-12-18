@@ -6,6 +6,21 @@ export const pilotVersion = 'nightcrew-issue-pilot-v2';
 const sha = /^[a-f0-9]{40}(?![\s\S])/;
 const fingerprint = /^[a-f0-9]{64}(?![\s\S])/;
 
+export function pilotEvidenceRef(value: unknown): value is string {
+  return typeof value === 'string' && /^sha256:[a-f0-9]{64}(?![\s\S])/.test(value);
+}
+
+export function pilotDisposition(value: Assessment) {
+  const { disposition, canonicalIssue, fixRef } = value;
+  if (canonicalIssue !== undefined && (disposition !== 'duplicate' || !Number.isSafeInteger(canonicalIssue) || canonicalIssue <= 0)) {
+    throw new Error('Invalid pilot canonical issue');
+  }
+  if (fixRef !== undefined && (disposition !== 'already-fixed' || typeof fixRef !== 'string' || !sha.test(fixRef))) {
+    throw new Error('Invalid pilot fix reference');
+  }
+  return { disposition, canonicalIssue, fixRef };
+}
+
 export type PilotScenario = { base: string; binding: string; id: string; expected: string };
 export type ScenarioObservation = {
   sha: string; binding: string; id: string; expected: string; observed: string;
@@ -34,7 +49,7 @@ export function observation(value: unknown, scenario: PilotScenario, revision: s
       v.expected !== scenario.expected || !scenarioValue(v.observed) ||
       (v.outcome !== 'passed' && v.outcome !== 'assertion-failed') ||
       (v.outcome === 'passed') !== (v.expected === v.observed) ||
-      typeof v.evidenceRef !== 'string' || !/^sha256:[a-f0-9]{64}(?![\s\S])/.test(v.evidenceRef)) {
+      !pilotEvidenceRef(v.evidenceRef)) {
     throw new Error('Missing or mismatched pilot scenario evidence');
   }
   return { sha: revision, binding: scenario.binding, id: scenario.id, expected: scenario.expected,
@@ -53,26 +68,32 @@ export function admittedBaseline(value: PilotAssessment, scenario: PilotScenario
 
 function redactUrlCredentials(value: string): string {
   const chunks: string[] = [];
-  let authority = -1, colon = -1, copied = 0;
-  // Each character is visited once. A nested scheme's slash ends the outer
-  // authority, so a new scheme can replace the pending one without rescanning.
+  let authority = -1, at = -1, copied = 0;
+  const finishAuthority = () => {
+    if (at >= 0) {
+      chunks.push(value.slice(copied, authority), '[redacted]@');
+      copied = at + 1;
+    }
+    authority = at = -1;
+  };
+  // Scan once and use the last @ in each authority, as HTTP URL parsers do.
   for (let i = 0; i < value.length; i++) {
     const char = value[i];
     if (char === 'h' || char === 'H') {
       const prefix = value.slice(i, i + 8).toLowerCase();
       const length = prefix === 'https://' ? 8 : prefix.startsWith('http://') ? 7 : 0;
-      if (length) { authority = i + length; colon = -1; continue; }
-    }
-    if (authority < 0 || i < authority) continue;
-    if (char === '@') {
-      if (colon > authority && colon < i - 1) {
-        chunks.push(value.slice(copied, authority), '[redacted]@');
-        copied = i + 1;
+      if (length) {
+        finishAuthority();
+        authority = i + length;
+        i = authority - 1;
+        continue;
       }
-      authority = -1;
-    } else if (char === '/' || /\s/.test(char)) authority = -1;
-    else if (char === ':' && i > authority && colon < 0) colon = i;
+    }
+    if (authority < 0) continue;
+    if (char === '@') at = i;
+    else if (char === '/' || char === '\\' || char === '?' || char === '#' || /\s/.test(char)) finishAuthority();
   }
+  finishAuthority();
   if (!chunks.length) return value;
   chunks.push(value.slice(copied));
   return chunks.join('');
@@ -87,7 +108,9 @@ export function pilotEvidenceText(value: string): string {
 }
 
 export function pilotVerificationEvidence(values: string[]): string[] {
-  return values.slice(0, 24).map(pilotEvidenceText);
+  // Preserve the opening rationale and the tail, where the inspector appends failures.
+  const capped = values.length > 24 ? [...values.slice(0, 12), ...values.slice(-12)] : values;
+  return capped.map(pilotEvidenceText);
 }
 
 export function pilotRejectionFeedback(verification: Verification, spec: PilotScenario, candidate: string) {

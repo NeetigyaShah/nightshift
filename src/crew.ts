@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { discover, history } from './discovery.ts';
 import { assess, preflightPilot, repair, verify } from './repair.ts';
-import { admittedBaseline, observation, pilotEvidenceText, pilotScenario, pilotVerificationEvidence, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
+import { admittedBaseline, observation, pilotDisposition, pilotEvidenceRef, pilotEvidenceText, pilotScenario, pilotVerificationEvidence, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
 import { publish } from './publisher.ts';
 import { Store } from './store.ts';
 import { runIssueTriage, type TriagePorts } from './issue-triage-runtime.ts';
@@ -204,6 +204,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     };
     const validatePilotAssessment = (value: PilotAssessment): PilotAssessment => {
       assessment(value);
+      pilotDisposition(value);
       if (value.infrastructure !== undefined && (value.infrastructure !== true || value.disposition !== 'report-only')) {
         throw new Error('Invalid pilot assessment outcome');
       }
@@ -215,7 +216,8 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     const validatePilotCandidate = (value: Repair): Repair => {
       if (!value || value.base !== approved!.base || typeof value.sha !== 'string' || !/^[a-f0-9]{40}$/.test(value.sha) ||
           value.sha === value.base || !value.worktree || !repo.sonarProject || !value.vortex || value.vortex.candidate !== value.sha ||
-          value.vortex.project !== repo.sonarProject || value.vortex.status !== 'passed' || !/^[a-f0-9]{64}$/.test(value.vortex.diffSha256)) {
+          value.vortex.project !== repo.sonarProject || value.vortex.status !== 'passed' || !/^[a-f0-9]{64}$/.test(value.vortex.diffSha256) ||
+          !pilotEvidenceRef(value.vortex.evidenceRef)) {
         throw new Error('Pilot requires candidate-bound Vortex evidence');
       }
       return value;
@@ -258,7 +260,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
       if (!failure && a?.disposition === 'repair' && !last) throw new Error('Admitted pilot lacks an independent inspection');
       const outcome = failure ? 'infrastructure' : last?.outcome ?? (a?.infrastructure ? 'infrastructure' : 'not-admitted');
       const status = outcome === 'verified' || outcome === 'not-admitted' ? 'recorded' : 'blocked';
-      return { status, outcome, proofVersion: pilotVersion, base: approved!.base, baseline: a?.baseline, attempts,
+      return { status, outcome, proofVersion: pilotVersion, ...a && pilotDisposition(a), base: approved!.base, baseline: a?.baseline, attempts,
         sonarQualityGate: 'not-run', reason: failure ?? (outcome === 'verified' ? 'Candidate independently verified; publishing disabled' : last?.reason ?? a?.reason) };
     };
     const pilotStages: typeof stages = {
@@ -344,11 +346,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         if (result && result.status !== 'succeeded') throw new Error('Pilot did not complete with a validated local handover');
         assertOwned();
         if (JSON.stringify(disposition) !== JSON.stringify(handover)) {
-          // Earlier v2 output omitted attempt evidence. Only upgrade it from
-          // the same validated receipts when the rest of the handover agrees.
-          const earlierV2 = { ...handover, attempts: handover.attempts.map(({ evidence: _evidence, ...attempt }) => attempt) };
-          if (JSON.stringify(disposition) !== JSON.stringify(earlierV2)) throw new Error('Pilot handover disagrees with its validated proof');
-          store.save(id, 'publication', handover);
+          throw new Error('Pilot handover disagrees with its validated proof');
         }
         store.settle(id, false, 60_000, generation);
         store.log('case.finished', handover, id);

@@ -164,7 +164,7 @@ export async function execute(request: unknown, underRepairLock = false): Promis
   const repos = object(policy.repos), slug = text(t.repoSlug);
   if (!Object.hasOwn(repos, slug)) throw Error('Unapproved repository');
   const repo = object(repos[slug]);
-  keys(repo, ['path', 'base', 'paths', 'consent', 'regression', 'checks', 'historicalGood', 'suspectLimit', 'duplicates', 'uiPaths', 'routes', 'browser', 'nonUiReason']);
+  keys(repo, ['path', 'base', 'paths', 'consent', 'regression', 'checks', 'historicalGood', 'suspectLimit', 'duplicates', 'uiPaths', 'routes', 'browser', 'nonUiReason', 'regressionTestPaths']);
   if (!SHA.test(text(repo.base))) throw Error('Pinned base required');
   for (const p of array(repo.paths)) if (!p || isAbsolute(p) || p.includes('\\') || p.split('/').some(s => !s || s === '.' || s === '..' || /^(\.git|\.tirion|\.agents|\.omega|\.env.*|.*\.(pem|key|p12)|credentials.*)$/i.test(s))) throw Error('Unsafe scope');
   const source = await canonical(repo.path);
@@ -192,12 +192,17 @@ export async function execute(request: unknown, underRepairLock = false): Promis
     if (role === 'preflight' ? root !== source : role === 'reconcile' ? root !== repairRoot :
         !inside(repairRoot, root) || (role === 'ask' && !/^baseline-[\w-]{1,100}$/.test(relative(repairRoot, root))) ||
         (role === 'review' && !/^verify-[\w-]{1,100}$/.test(relative(repairRoot, root)))) throw Error('Unowned model role checkout');
+    const modelLock = join(repairRoot, 'model.flock');
     if (!underRepairLock) {
-      const out = await run('/usr/bin/flock', ['--exclusive', '--nonblock', '--no-fork', join(repairRoot, 'model.flock'),
+      const out = await run('/usr/bin/flock', ['--exclusive', '--nonblock', '--no-fork', modelLock,
         process.execPath, fileURLToPath(import.meta.url), 'nightcrew-v1', '--under-repair-lock'], '/', JSON.stringify(t), 280_000);
       if (out.code !== 0) throw Error('Repair worker unavailable or attempt needs reconciliation');
       return JSON.parse(out.stdout);
     }
+    // The argument only says the caller intends to hold the lock. A competing nonblocking
+    // lock attempt must be refused, otherwise direct invocation would bypass serialization.
+    const probe = await run('/usr/bin/flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '73', modelLock, '/bin/true'], '/', '', 5_000);
+    if (probe.code !== 73) throw Error('Repair worker lock is not held');
     if (task.worktree) {
       if (await canonical(task.worktree) !== task.worktree) throw Error('Invalid case path');
       const checkpoint = object(JSON.parse(await readFile(task.worktree + '.json', 'utf8')));

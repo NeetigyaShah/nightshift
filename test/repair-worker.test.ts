@@ -52,7 +52,7 @@ test('terminal receipts and replacements refuse model claims, unsupported state 
 });
 
 test('Vortex evidence rejects replay, wrong project/base and apparent passes without the exact analyzed patch', () => {
-  assert.deepEqual(proof({}, proofPatch), { project: bind.project, status: 'passed', diffSha256: hashText(proofPatch) });
+  assert.deepEqual(proof({}, proofPatch), { project: bind.project, status: 'passed', diffSha256: hashText(proofPatch), evidenceRef: 'sha256:' + 'c'.repeat(64) });
   for (const bad of [{ nonce: 'previous' }, { project: 'unrelated' }, { repo: 'other/repo' }, { issue: 4 }, { base: 'e'.repeat(40) },
     { status: 'ready' }, { diffSha256: hashText('different bytes') }, { evidenceRef: '' }, { stdout: 'raw analysis' }]) {
     assert.throws(() => proof(bad, proofPatch));
