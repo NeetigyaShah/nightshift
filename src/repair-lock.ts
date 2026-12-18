@@ -65,23 +65,24 @@ export async function withRepairLock<T>(path: string, work: () => Promise<T>): P
     child.once('error', stop);
     child.stdin!.on('error', stop);
     const startup = setTimeout(stop, HANDSHAKE_MS);
+    let result!: T, failure: unknown, failed = false;
     try {
       await Promise.race([ready.promise, close.then(code => {
         throw Error(code === BUSY && !invalid ? 'Repair lock busy' : 'Repair lock acquisition not proven');
       })]);
       if (closed || invalid) throw Error('Repair lock acquisition not proven');
       clearTimeout(startup);
-      return await work();
-    } finally {
-      clearTimeout(startup);
-      releasing = true;
-      if (!closed && !invalid) child.stdin!.end('R');
-      const shutdown = setTimeout(stop, HANDSHAKE_MS);
-      const code = await close;
-      clearTimeout(shutdown);
-      if (output === READY || output === DONE) {
-        if (invalid || code !== 0 || output !== DONE) throw Error('Repair lock release not proven');
-      }
-    }
+      result = await work();
+    } catch (error) { failed = true; failure = error; }
+    clearTimeout(startup);
+    releasing = true;
+    if (!closed && !invalid) child.stdin!.end('R');
+    const shutdown = setTimeout(stop, HANDSHAKE_MS);
+    const code = await close;
+    clearTimeout(shutdown);
+    // The work's own failure is the more useful error; an unproven release is still reported on success.
+    if (failed) throw failure;
+    if ((output === READY || output === DONE) && (invalid || code !== 0 || output !== DONE)) throw Error('Repair lock release not proven');
+    return result;
   } finally { await fd.close(); }
 }
