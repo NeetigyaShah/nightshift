@@ -1,15 +1,22 @@
-import assert from 'node:assert/strict';
+import assert, { AssertionError } from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createWorkQueue, createWorkQueueSqliteEventStore } from '@future-agi/omega-core';
 import { run, type Services } from '../src/crew.ts';
+import { readPilotScenarioReceipt } from '../src/repair.ts';
 import { Store, signalKey } from '../src/store.ts';
+import type { PilotScenario, ScenarioObservation } from '../src/pilot.ts';
 import type { Assessment, Config, Repair, RepairAttempt, Signal } from '../src/types.ts';
+
+// The hard-kill test can launch this file as the fixture worker without registering tests.
+const workerMode = process.argv[2] === '--pilot-fixture-worker';
+const test = (workerMode ? () => {} : nodeTest) as typeof nodeTest;
 
 const repairAssessment: Assessment = {
   disposition: 'repair', reason: 'Reproduced locally', allowedPaths: ['fixture.ts'], evidence: ['fixture repro'],
@@ -17,15 +24,15 @@ const repairAssessment: Assessment = {
 function signal(id: string, kind: Signal['kind'] = 'issue'): Signal {
   return { id, kind, repo: 'fixture/local', title: id, detail: `local ${id}`, evidence: ['fixture intake'] };
 }
-async function fixture(signals: Signal[]) {
-  const root = await mkdtemp(join(tmpdir(), 'nightcrew-crew-'));
+async function fixture(signals: Signal[], existingRoot?: string, now?: () => number) {
+  const root = existingRoot ?? await mkdtemp(join(tmpdir(), 'nightcrew-crew-'));
   const config: Config = {
     stateDir: join(root, 'state'), publish: false, concurrency: 2,
     repos: [{ slug: 'fixture/local', path: root, allowedPaths: ['fixture.ts'] }],
   };
   let store = new Store(config.stateDir);
   let events = createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') });
-  let queue = createWorkQueue({ eventStore: events });
+  let queue = createWorkQueue({ eventStore: events, now });
   const calls = { history: [] as string[], assess: [] as string[], repair: [] as string[], verify: [] as string[] };
   const publications: { signal: Signal; assessment: Assessment; candidate?: Repair }[] = [];
   const effects: string[] = [];
@@ -64,8 +71,9 @@ async function fixture(signals: Signal[]) {
       events.close?.();
       store = new Store(config.stateDir);
       events = createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') });
-      queue = createWorkQueue({ eventStore: events });
+      queue = createWorkQueue({ eventStore: events, now });
     },
+    close() { store.close(); events.close?.(); },
     async cleanup() {
       store.close();
       events.close?.();
@@ -212,23 +220,49 @@ test('failed browser or Git verification never routes to the publisher', { timeo
 });
 
 // The live broker is not invoked here. These ports exercise the real Omega graph and SQLite stores only.
-async function pilotFixture() {
+const seatsScenario: PilotScenario = { base: 'a'.repeat(40), binding: 'd'.repeat(64), id: 'count-open-seats', expected: '2' };
+const privateRunnerOutput = 'fixture raw output must not be saved';
+
+// The fixed operator assertion exercises the same local API on two trusted
+// implementations; only the target behavior changes. No subprocess, Git, or
+// real broker/Vortex capability is simulated as available outside this test port.
+const oldSeats = (reserved: boolean[]) => reserved.length;
+const fixedSeats = (reserved: boolean[]) => reserved.filter(seat => !seat).length;
+function seatsReceipt(sha: string, countOpen: typeof oldSeats) {
+  const observed = String(countOpen([false, true, false]));
+  const { id: scenario, expected } = seatsScenario;
+  let code = 0;
+  try { assert.equal(observed, expected); }
+  catch (error) { if (!(error instanceof AssertionError)) throw error; code = 1; }
+  const evidence = 'sha256:' + createHash('sha256').update(JSON.stringify({ sha, scenario, expected, observed })).digest('hex');
+  return { protocol: 'nightcrew-v1', isolated: true, network: 'denied', secrets: 'none', production: 'denied', treeStopped: true,
+    code, stdout: privateRunnerOutput, stderr: privateRunnerOutput,
+    result: { sha, scenario, expected, observed, evidence, passed: code === 0, ...(code ? { failureKind: 'assertion' } : {}) } };
+}
+function seatsObservation(sha: string, implementation: typeof oldSeats) {
+  return readPilotScenarioReceipt(seatsReceipt(sha, implementation), seatsScenario, sha);
+}
+
+async function pilotFixture(root?: string, now?: () => number) {
   const selected = { ...signal('selected'), issue: 10 };
   const other = { ...signal('other'), issue: 11 };
-  const f = await fixture([selected, other, { ...selected, repo: 'foreign/local' }]);
+  const f = await fixture([selected, other, { ...selected, repo: 'foreign/local' }], root, now);
   f.config.pilot = { repo: selected.repo, issue: selected.issue };
   f.config.repos[0]!.sonarProject = 'fixture';
-  f.services.preflightPilot = async () => {};
+  f.services.preflightPilot = async () => seatsScenario;
   f.services.assess = async (...args) => {
     f.calls.assess.push(args[2].id);
-    return { ...repairAssessment, rootCause: 'Fixture behavior', acceptance: {
-      base: 'a'.repeat(40), scenario: 'Fixture scenario', expected: 'new', observed: 'old',
+    assert.deepEqual(args[4], seatsScenario);
+    const baseline = seatsObservation(seatsScenario.base, oldSeats);
+    return { ...repairAssessment, rootCause: 'Reserved seats included in count', baseline, acceptance: {
+      base: baseline.sha, scenario: baseline.id, expected: baseline.expected, observed: baseline.observed,
     } };
   };
   const attempts: RepairAttempt[] = [];
   const candidates: Repair[] = [];
-  f.services.repair = async (_config, repo, _signal, _history, _assessment, _id, attempt) => {
+  f.services.repair = async (_config, repo, _signal, _history, _assessment, _id, attempt, approved) => {
     assert.ok(attempt);
+    assert.deepEqual(approved, seatsScenario);
     attempts.push(attempt);
     const sha = 'b'.repeat(39) + attempt.number;
     const candidate = { base: 'a'.repeat(40), sha, worktree: join(repo.path, String(attempt.number)),
@@ -248,11 +282,13 @@ async function pilotFixture() {
 test('pilot limits intake to one issue and passes independent rejection to the next repair', async () => {
   const { f, selected, id, attempts, candidates } = await pilotFixture();
   const inspected: string[] = [];
-  f.services.verify = async (_config, _repo, _signal, _assessment, candidate) => {
+  f.services.verify = async (_config, _repo, _signal, a, candidate, approved) => {
+    assert.deepEqual(approved, seatsScenario);
+    assert.equal(a.baseline?.outcome, 'assertion-failed');
     inspected.push(candidate.sha);
     return inspected.length === 1
-      ? { passed: false, retryable: true, reason: 'Fixture assertion failed', evidence: ['observed false'] }
-      : { passed: true, reason: 'Fixture assertion passed', evidence: ['observed true'] };
+      ? { passed: false, retryable: true, reason: 'Fixture assertion failed', evidence: ['reserved seat still counted'], regression: seatsObservation(candidate.sha, oldSeats) }
+      : { passed: true, reason: 'Fixture assertion passed', evidence: ['open seats counted'], regression: seatsObservation(candidate.sha, fixedSeats) };
   };
   try {
     await f.once();
@@ -261,6 +297,7 @@ test('pilot limits intake to one issue and passes independent rejection to the n
     assert.deepEqual(attempts.map(attempt => attempt.number), [1, 2]);
     assert.equal(attempts[1]?.previous?.candidate.sha, candidates[0]?.sha);
     assert.equal(attempts[1]?.previous?.verification.reason, 'Fixture assertion failed');
+    assert.deepEqual(f.store.output(id(), 'verification-1'), attempts[1]?.previous?.verification);
     assert.deepEqual(inspected, candidates.map(candidate => candidate.sha));
     assert.equal(f.store.checkpoint(id())?.phase, 'finished');
     assert.equal(f.store.output<{ status: string }>(id(), 'publication')?.status, 'recorded');
@@ -270,16 +307,28 @@ test('pilot limits intake to one issue and passes independent rejection to the n
     await f.once();
     assert.equal(attempts.length, 2);
     assert.equal(f.store.state(id())?.status, 'done');
+    const handover = {
+      baseline: seatsObservation(seatsScenario.base, oldSeats),
+      rejected: seatsObservation(candidates[0]!.sha, oldSeats),
+      verified: seatsObservation(candidates[1]!.sha, fixedSeats),
+    };
+    const rows = f.store.report() as { event: string; detail: string }[];
+    const report = JSON.parse(rows.find(row => row.event === 'case.finished')!.detail);
+    assert.equal(report.outcome, 'verified');
+    assert.deepEqual(report.baseline, handover.baseline);
+    assert.deepEqual(report.attempts.map((attempt: { regression: ScenarioObservation }) => attempt.regression), [handover.rejected, handover.verified]);
+    assert.doesNotMatch(JSON.stringify(rows), new RegExp(privateRunnerOutput));
   } finally { await f.cleanup(); }
 });
 
 test('pilot stops at three rejected candidates and never publishes', async () => {
   const { f, id, attempts } = await pilotFixture();
-  f.services.verify = async () => ({ passed: false, retryable: true, reason: 'Still incorrect', evidence: ['fixture'] });
+  f.services.verify = async (_config, _repo, _signal, _a, candidate) => ({ passed: false, retryable: true,
+    reason: 'Still incorrect', evidence: ['fixture'], regression: seatsObservation(candidate.sha, oldSeats) });
   try {
     await f.once();
     assert.deepEqual(attempts.map(attempt => attempt.number), [1, 2, 3]);
-    assert.equal(f.store.output<{ status: string }>(id(), 'publication')?.status, 'blocked');
+    assert.equal(f.store.output<{ outcome: string }>(id(), 'publication')?.outcome, 'fix-rejected');
   } finally { await f.cleanup(); }
 });
 
@@ -289,7 +338,7 @@ test('pilot does not try to correct an infrastructure failure', async () => {
   try {
     await f.once();
     assert.equal(attempts.length, 1);
-    assert.equal(f.store.output<{ status: string }>(id(), 'publication')?.status, 'blocked');
+    assert.equal(f.store.output<{ outcome: string }>(id(), 'publication')?.outcome, 'infrastructure');
   } finally { await f.cleanup(); }
 });
 
@@ -321,12 +370,49 @@ test('pilot does not inspect a candidate with mismatched Vortex evidence', async
   } finally { await f.cleanup(); }
 });
 
+test('pilot abstains when the independent scenario passes on the base', async () => {
+  const { f, id, attempts } = await pilotFixture();
+  f.services.assess = async () => ({ disposition: 'report-only', reason: 'No assertion failure on base',
+    allowedPaths: [], evidence: [], baseline: seatsObservation(seatsScenario.base, fixedSeats) });
+  try {
+    await f.once();
+    assert.equal(attempts.length, 0);
+    const handover = f.store.output<{ outcome: string; baseline: ScenarioObservation }>(id(), 'publication');
+    assert.equal(handover?.outcome, 'not-admitted');
+    assert.equal(handover?.baseline.outcome, 'passed');
+  } finally { await f.cleanup(); }
+});
+
+test('pilot treats malformed or mismatched scenario receipts as infrastructure, not assertions', () => {
+  const receipt = seatsReceipt(seatsScenario.base, oldSeats);
+  const withResult = (overrides: Record<string, unknown>) => ({ ...receipt, result: { ...receipt.result, ...overrides } });
+  for (const invalid of [
+    { ...receipt, protocol: 'unknown' }, { ...receipt, code: 2 }, { ...receipt, treeStopped: false },
+    withResult({ failureKind: 'timeout' }), withResult({ observed: seatsScenario.expected }),
+    withResult({ observed: 'private runner output' }), withResult({ expected: '42' }), withResult({ scenario: 'candidate-test' }),
+    withResult({ sha: 'e'.repeat(40) }), withResult({ route: '/unrelated' }), withResult({ evidence: 'filesystem/path/raw.log' }),
+  ]) assert.throws(() => readPilotScenarioReceipt(invalid, seatsScenario, seatsScenario.base), /receipt|evidence/);
+});
+
+test('pilot cannot verify a candidate with missing or cross-revision scenario evidence', async () => {
+  for (const regression of [undefined, seatsObservation(seatsScenario.base, fixedSeats)]) {
+    const { f, id, attempts } = await pilotFixture();
+    f.services.verify = async () => ({ passed: true, reason: 'Claimed success', evidence: ['unbound'], regression });
+    try {
+      await f.once();
+      assert.equal(attempts.length, 1);
+      assert.equal(f.store.output(id(), 'verification-1'), undefined);
+      assert.equal(f.store.output<{ outcome: string }>(id(), 'publication')?.outcome, 'infrastructure');
+    } finally { await f.cleanup(); }
+  }
+});
+
 test('pilot survives a hard kill in inspection and retains completed stages', { timeout: 40_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'nightcrew-pilot-recovery-'));
-  const script = fileURLToPath(new URL('./fixtures/pilot-process.ts', import.meta.url));
+  const script = fileURLToPath(import.meta.url);
   const workers: ReturnType<typeof spawn>[] = [];
   const launch = (phase: string) => {
-    const child = spawn(process.execPath, [script, root, phase], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    const child = spawn(process.execPath, [script, '--pilot-fixture-worker', root, phase], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
     workers.push(child);
     return child;
   };
@@ -360,6 +446,11 @@ test('pilot survives a hard kill in inspection and retains completed stages', { 
       const entries = (await Promise.all(runs.map(file => readFile(join(stateDir, 'runs', file), 'utf8')))).join('');
       assert.match(entries, /"event":"pilot.recovery"/);
       assert.equal((entries.match(/"event":"workflow.step.started"[^\n]+"node":"engineer-1"/g) ?? []).length, 1);
+      const rows = entries.trim().split('\n').map(line => JSON.parse(line));
+      const finished = rows.find(row => row.event === 'case.finished').detail;
+      assert.deepEqual(finished.baseline, seatsObservation(seatsScenario.base, oldSeats));
+      assert.deepEqual(finished.attempts[0].regression, seatsObservation(finished.attempts[0].candidate, fixedSeats));
+      assert.doesNotMatch(entries, new RegExp(privateRunnerOutput));
     } finally { after.close(); }
   } finally {
     for (const worker of workers) if (worker.exitCode === null && worker.signalCode === null) {
@@ -369,3 +460,27 @@ test('pilot survives a hard kill in inspection and retains completed stages', { 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+if (workerMode) {
+  const [, , , root, phase] = process.argv;
+  if (!root || (phase !== 'interrupt' && phase !== 'resume')) throw new Error('Invalid pilot test worker invocation');
+  const { f } = await pilotFixture(root, phase === 'resume' ? () => Date.now() + 180_000 : Date.now);
+  if (phase === 'resume') {
+    const forbidden = () => assert.fail('Completed pilot stage ran again');
+    f.services.history = forbidden;
+    f.services.assess = forbidden;
+    f.services.repair = forbidden;
+  }
+  f.services.verify = async (_config, _repo, _signal, a, candidate, approved) => {
+    assert.deepEqual(approved, seatsScenario);
+    assert.deepEqual(a.baseline, seatsObservation(seatsScenario.base, oldSeats));
+    assert.equal(candidate.sha, 'b'.repeat(39) + '1');
+    if (phase === 'interrupt') {
+      process.send?.('inspector-started');
+      await new Promise<void>(() => { process.on('message', () => {}); });
+    }
+    return { passed: true, reason: 'Fixture API passes after restart', evidence: ['open seats counted'],
+      regression: seatsObservation(candidate.sha, fixedSeats) };
+  };
+  try { await f.once(); } finally { f.close(); }
+}

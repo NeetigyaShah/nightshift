@@ -6,14 +6,17 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { discover, history } from './discovery.ts';
 import { assess, preflightPilot, repair, verify } from './repair.ts';
-import { pilotWorkflow, repairRounds } from './pilot.ts';
+import { admittedBaseline, observation, pilotEvidenceText, pilotScenario, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
 import { publish } from './publisher.ts';
 import { Store } from './store.ts';
 import { runIssueTriage, type TriagePorts } from './issue-triage-runtime.ts';
 import type { Assessment, Config, History, PublishResult, Repair, RepoConfig, Signal, Verification } from './types.ts';
 
 export const defaultServices = { discover, history, assess, repair, verify, publish, preflightPilot };
-export type Services = typeof defaultServices;
+export type Services = Omit<typeof defaultServices, 'preflightPilot'> & {
+  // Validate broker/fixture preflight output at the workflow boundary.
+  preflightPilot: (config: Config, repo: RepoConfig) => Promise<unknown>;
+};
 const visibility = 120_000;
 async function vortexStatus(file: string, target: string, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -92,14 +95,18 @@ function assessment(value: Assessment): Assessment {
   return value;
 }
 export async function run(config: Config, options: { once?: boolean; services?: Services; store?: Store; queue?: WorkQueue; triagePorts?: TriagePorts } = {}): Promise<void> {
-  if (config.triage !== undefined) return runIssueTriage(config, options.once === true, options.triagePorts);
+  if (config.triage !== undefined) {
+    if (config.pilot) throw new Error('Pilot and triage must use separate runs');
+    return runIssueTriage(config, options.once === true, options.triagePorts);
+  }
   const services = options.services ?? defaultServices;
   const pilot = config.pilot;
   const pilotRepo = pilot && config.repos.find(repo => repo.slug.toLowerCase() === pilot.repo.toLowerCase());
+  let approved: ReturnType<typeof pilotScenario> | undefined;
   if (pilot) {
     if (config.publish === true || !pilotRepo || !Number.isSafeInteger(pilot.issue) || pilot.issue < 1 ||
         (pilotRepo.enabled && !pilotRepo.enabled.includes('issue'))) throw new Error('Invalid read-only pilot repository or issue');
-    await services.preflightPilot(config, pilotRepo);
+    approved = pilotScenario(await services.preflightPilot(config, pilotRepo));
   } else await readiness(config);
   const accept = (signal: Signal) => !pilot || (signal.kind === 'issue' && signal.issue === pilot.issue &&
     signal.repo.toLowerCase() === pilotRepo!.slug.toLowerCase());
@@ -195,55 +202,89 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         return result;
       }
     };
+    const validatePilotAssessment = (value: PilotAssessment): PilotAssessment => {
+      assessment(value);
+      if (value.infrastructure !== undefined && (value.infrastructure !== true || value.disposition !== 'report-only')) {
+        throw new Error('Invalid pilot assessment outcome');
+      }
+      const baseline = value.disposition === 'repair' ? admittedBaseline(value, approved!) :
+        value.baseline === undefined ? undefined : observation(value.baseline, approved!, approved!.base);
+      return { ...value, baseline, reason: pilotEvidenceText(value.reason), rootCause: value.rootCause && pilotEvidenceText(value.rootCause),
+        evidence: value.evidence.map(pilotEvidenceText) };
+    };
+    const validatePilotCandidate = (value: Repair): Repair => {
+      if (!value || value.base !== approved!.base || typeof value.sha !== 'string' || !/^[a-f0-9]{40}$/.test(value.sha) ||
+          value.sha === value.base || !value.worktree || !repo.sonarProject || !value.vortex || value.vortex.candidate !== value.sha ||
+          value.vortex.project !== repo.sonarProject || value.vortex.status !== 'passed' || !/^[a-f0-9]{64}$/.test(value.vortex.diffSha256)) {
+        throw new Error('Pilot requires candidate-bound Vortex evidence');
+      }
+      return value;
+    };
+    const validatePilotVerification = (value: PilotVerification, candidate: Repair): PilotVerification => {
+      if (!value || typeof value.passed !== 'boolean' || typeof value.reason !== 'string' || !Array.isArray(value.evidence) ||
+          (value.retryable !== undefined && value.retryable !== true)) throw new Error('Invalid pilot verification');
+      const regression = value.regression === undefined ? undefined : observation(value.regression, approved!, candidate.sha);
+      if ((value.passed && (!value.evidence.length || value.retryable || regression?.outcome !== 'passed')) ||
+          (value.retryable && (!value.evidence.length || !regression))) throw new Error('Pilot verification lacks exact candidate evidence');
+      return { passed: value.passed, retryable: value.retryable, reason: pilotEvidenceText(value.reason),
+        evidence: value.evidence.map(pilotEvidenceText), regression };
+    };
+    const pilotHandover = () => {
+      const a = validatePilotAssessment(store.output<PilotAssessment>(id, 'assessment')!);
+      const attempts = repairRounds.flatMap(attempt => {
+        const value = store.output<PilotVerification>(id, `verification-${attempt}`);
+        if (!value) return [];
+        const candidate = validatePilotCandidate(store.output<Repair>(id, `repair-${attempt}`)!);
+        const verdict = validatePilotVerification(value, candidate);
+        return [{ attempt, candidate: candidate.sha, vortex: candidate.vortex, regression: verdict.regression,
+          outcome: verdict.passed ? 'verified' : verdict.retryable ? 'fix-rejected' : 'infrastructure', reason: verdict.reason }];
+      });
+      const last = attempts.at(-1);
+      if (a.disposition === 'repair' && !last) throw new Error('Admitted pilot lacks an independent inspection');
+      const outcome = last?.outcome ?? (a.infrastructure ? 'infrastructure' : 'not-admitted');
+      const status = outcome === 'verified' || outcome === 'not-admitted' ? 'recorded' : 'blocked';
+      return { status, outcome, proofVersion: pilotVersion, base: approved!.base, baseline: a.baseline, attempts,
+        sonarQualityGate: 'not-run', reason: outcome === 'verified' ? 'Candidate independently verified; publishing disabled' : last?.reason ?? a.reason };
+    };
     const pilotStages: typeof stages = {
       detective: async () => {
         const result = await stages.history!() as History;
         return { related: result.related.length, merges: result.merges.length };
       },
       investigator: async () => {
-        const result = await stages.assess!() as Assessment;
-        if (result.disposition === 'repair' && (!result.rootCause?.trim() || !result.acceptance ||
-            !/^[a-f0-9]{40}$/.test(result.acceptance.base) || !result.acceptance.scenario.trim() ||
-            !result.acceptance.expected.trim() || !result.acceptance.observed.trim())) throw new Error('Pilot baseline evidence is incomplete');
+        const result = await stage('assessment', () => services.assess(config, repo, signal, store.output<History>(id, 'history')!, approved), validatePilotAssessment);
+        acquireCanonical(result);
+        assertOwned();
+        if (result.baseline) store.log('pilot.baseline', result.baseline, id);
         return { disposition: result.disposition };
       },
-      handover: () => stage('publication', async () => {
-        for (const round of [...repairRounds].reverse()) {
-          const verdict = store.output<Verification>(id, `verification-${round}`);
-          if (!verdict) continue;
-          const candidate = store.output<Repair>(id, `repair-${round}`)!;
-          const evidence = { attempt: round, base: candidate.base, candidate: candidate.sha, vortex: candidate.vortex, sonarQualityGate: 'not-run' };
-          return verdict.passed
-            ? { status: 'recorded', reason: 'Candidate independently verified; publishing disabled', ...evidence }
-            : { status: 'blocked', reason: verdict.reason, ...evidence };
-        }
-        return { status: 'recorded', reason: store.output<Assessment>(id, 'assessment')?.reason ?? 'No candidate admitted' };
-      }),
+      handover: () => stage('publication', async () => pilotHandover()),
     };
     for (const round of repairRounds) {
       pilotStages[`engineer-${round}`] = async () => {
-        const a = assessment(store.output<Assessment>(id, 'assessment')!);
+        const a = validatePilotAssessment(store.output<PilotAssessment>(id, 'assessment')!);
+        admittedBaseline(a, approved!);
         acquireCanonical(a);
-        const previous = round > 1 ? {
-          candidate: store.output<Repair>(id, `repair-${round - 1}`)!,
-          verification: store.output<Verification>(id, `verification-${round - 1}`)!,
-        } : undefined;
-        if (previous && (!previous.candidate || previous.verification?.retryable !== true || previous.verification.passed)) throw new Error('Correction not authorized by the inspector');
-        const candidate = await stage(`repair-${round}`, () => services.repair(config, repo, signal, store.output<History>(id, 'history')!, a, id, { number: round, previous }), value => {
-          if (!value || value.base !== a.acceptance?.base || !/^[a-f0-9]{40}$/.test(value.sha) || value.sha === value.base || !value.worktree ||
-              !value.vortex || value.vortex.candidate !== value.sha || value.vortex.project !== repo.sonarProject ||
-              value.vortex.status !== 'passed' || !/^[a-f0-9]{64}$/.test(value.vortex.diffSha256)) throw new Error('Pilot requires candidate-bound Vortex evidence');
-          return value;
-        });
+        let previous: { candidate: Repair; verification: PilotVerification } | undefined;
+        if (round > 1) {
+          const candidate = validatePilotCandidate(store.output<Repair>(id, `repair-${round - 1}`)!);
+          const verification = validatePilotVerification(store.output<PilotVerification>(id, `verification-${round - 1}`)!, candidate);
+          if (!verification.retryable || verification.passed) throw new Error('Correction not authorized by the inspector');
+          previous = { candidate, verification };
+        }
+        const candidate = await stage(`repair-${round}`, () => services.repair(config, repo, signal,
+          store.output<History>(id, 'history')!, a, id, { number: round, previous }, approved), validatePilotCandidate);
         return { candidate: candidate.sha };
       };
       pilotStages[`inspector-${round}`] = async () => {
-        const verdict = await stage(`verification-${round}`, () => services.verify(config, repo, signal,
-          assessment(store.output<Assessment>(id, 'assessment')!), store.output<Repair>(id, `repair-${round}`)!), value => {
-          if (!value || typeof value.passed !== 'boolean' || typeof value.reason !== 'string' || !Array.isArray(value.evidence) ||
-              (value.passed && (!value.evidence.length || value.retryable))) throw new Error('Invalid pilot verification');
-          return value;
-        });
+        const a = validatePilotAssessment(store.output<PilotAssessment>(id, 'assessment')!);
+        admittedBaseline(a, approved!);
+        const candidate = validatePilotCandidate(store.output<Repair>(id, `repair-${round}`)!);
+        const verdict = await stage(`verification-${round}`, () => services.verify(config, repo, signal, a, candidate, approved),
+          value => validatePilotVerification(value, candidate));
+        assertOwned();
+        store.log('pilot.inspection', { attempt: round, candidate: candidate.sha, passed: verdict.passed,
+          retryable: verdict.retryable === true, regression: verdict.regression }, id);
         return { passed: verdict.passed, retryable: !verdict.passed && verdict.retryable === true };
       };
     }
@@ -266,14 +307,26 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         store.checkpoint(id, event.checkpoint);
       } });
       const checkpoint = store.checkpoint(id);
-      if (pilot && checkpoint) store.log('pilot.recovery', { phase: checkpoint.phase, superstep: checkpoint.superstep }, id);
+      if (pilot) {
+        const contract = { version: pilotVersion, scenario: approved };
+        const saved = store.output(id, 'pilot-contract');
+        assertOwned();
+        if (saved === undefined && !checkpoint && !store.output(id, 'assessment') && !store.output(id, 'publication')) {
+          store.save(id, 'pilot-contract', contract);
+        } else if (JSON.stringify(saved) !== JSON.stringify(contract)) {
+          throw new Error('Pilot checkpoint uses a different proof version or operator scenario');
+        }
+        if (checkpoint) store.log('pilot.recovery', { phase: checkpoint.phase, superstep: checkpoint.superstep }, id);
+      }
       const input = { caseId: id };
       const result = pilot && checkpoint?.phase === 'finished' ? undefined : checkpoint && checkpoint.phase !== 'finished'
         ? await runner.resume(workflow, { input }, { checkpoint })
         : await runner.run(workflow, { input });
       if (pilot) {
-        const disposition = store.output<PublishResult>(id, 'publication');
-        if ((result && result.status !== 'succeeded') || !disposition || !['recorded', 'blocked'].includes(disposition.status)) throw new Error('Pilot did not complete with a local handover');
+        const disposition = store.output(id, 'publication');
+        if ((result && result.status !== 'succeeded') || JSON.stringify(disposition) !== JSON.stringify(pilotHandover())) {
+          throw new Error('Pilot did not complete with a validated local handover');
+        }
         assertOwned();
         store.settle(id, false, 60_000, generation);
         store.log('case.finished', disposition, id);
@@ -286,7 +339,8 @@ export async function run(config: Config, options: { once?: boolean; services?: 
       try {
         assertOwned();
         if (pilot) {
-          const disposition = { status: 'blocked', reason: 'Pilot workflow failed; review its last checkpoint and worker capability before restarting' };
+          const disposition = { status: 'blocked', outcome: 'infrastructure', proofVersion: pilotVersion,
+            reason: 'Pilot workflow or evidence validation failed; review its checkpoint and worker capability' };
           store.save(id, 'publication', disposition);
           store.settle(id, false, 60_000, generation);
           store.log('case.finished', disposition, id);
@@ -316,7 +370,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
       assertLease();
       await queue.complete(lease.leaseId);
     } catch (error) {
-      store.log('case.error', { message: error instanceof Error ? error.message : String(error) }, typeof id === 'string' ? id : undefined);
+      store.log('case.error', { message: pilot ? 'Pilot was blocked; see the local handover and checkpoint' : error instanceof Error ? error.message : String(error) }, typeof id === 'string' ? id : undefined);
       // Queue default retries are disabled: only the fenced case owner schedules retries.
       try { assertLease(); await queue.fail(lease.leaseId, 'Case stopped; see durable status', { retryInMs: 60_000 }); } catch { /* Stale queue capability cannot be used. */ }
     } finally { clearInterval(timer); }
@@ -325,7 +379,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
   try {
     if (pilot) {
       store.startRun();
-      store.log('pilot.preflight.passed', { repo: pilot.repo, issue: pilot.issue, publishing: false });
+      store.log('pilot.preflight.passed', { repo: pilot.repo, issue: pilot.issue, scenario: approved, proofVersion: pilotVersion, publishing: false });
     }
     do {
       for (const repo of pilotRepo ? [pilotRepo] : config.repos) {
