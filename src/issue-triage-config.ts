@@ -3,6 +3,12 @@ import type { Config } from './types.ts';
 import type { IssueTriagePacket } from './issue-triage.ts';
 import { withoutCredentials } from './triage-model.ts';
 
+export type TriageHistoryConfig = {
+  repositoryId: string;
+  repositorySlug: string;
+  app: { id: string; installationId: string };
+};
+
 export type TriageConfig = {
   repositoryId: string;
   app: { id: string; installationId: string; botId: string; botLogin: string };
@@ -12,6 +18,7 @@ export type TriageConfig = {
   policy: IssueTriagePacket['policy'] & { holdLabels: string[] };
   worker: { origin: string; route: string };
   effects: { labels: boolean; reply: boolean };
+  history?: TriageHistoryConfig;
 };
 
 export const groups = ['type', 'area', 'priority', 'platform'] as const;
@@ -44,7 +51,7 @@ export function validateTriageConfig(config: Config): TriageConfig {
   if (!value || !repo || config.repos.length !== 1 || config.pilot !== undefined || config.publish === true ||
       !/^[a-z\d](?:[a-z\d-]{0,38})\/[a-z\d_.-]{1,100}$/i.test(repo.slug) || ['.', '..'].includes(repo.slug.split('/')[1]!) ||
       !withoutCredentials(repo.slug) || (repo.enabled !== undefined && (repo.enabled.length !== 1 || repo.enabled[0] !== 'issue')) ||
-      !only(value, ['repositoryId', 'app', 'startAt', 'commit', 'evidence', 'policy', 'worker', 'effects'])) return bad();
+      !only(value, ['repositoryId', 'app', 'startAt', 'commit', 'evidence', 'policy', 'worker', 'effects', 'history'])) return bad();
   const app = record(value.app), policy = record(value.policy), worker = record(value.worker);
   const effects = value.effects === undefined ? { labels: false, reply: false } : record(value.effects);
   const repositoryId = id(value.repositoryId), startAt = utc(value.startAt);
@@ -83,11 +90,22 @@ export function validateTriageConfig(config: Config): TriageConfig {
         !Number.isSafeInteger(e.endLine) || e.endLine < e.startLine || e.endLine - e.startLine > 40) return bad();
     evidence.push({ path: e.path, startLine: e.startLine, endLine: e.endLine });
   }
+  let history: TriageHistoryConfig | undefined;
+  if (value.history !== undefined) {
+    const input = record(value.history), historyApp = record(input?.app);
+    if (!input || !only(input, ['repositoryId', 'repositorySlug', 'app']) || id(input.repositoryId) !== repositoryId ||
+        input.repositorySlug !== repo.slug || !historyApp || !only(historyApp, ['id', 'installationId'])) return bad();
+    const appId = id(historyApp.id), installationId = id(historyApp.installationId);
+    if (!appId || !installationId || appId === id(app.id) || installationId === id(app.installationId)) return bad();
+    history = { repositoryId, repositorySlug: repo.slug, app: { id: appId, installationId } };
+  }
   return { repositoryId, app: { id: id(app.id)!, installationId: id(app.installationId)!, botId: id(app.botId)!, botLogin: app.botLogin },
     startAt, commit: value.commit, evidence, policy: { version: policy.version, labels, holdLabels: [...policy.holdLabels], allowReply: policy.allowReply },
-    worker: { origin: url.origin, route: worker.route }, effects: { labels: effects.labels, reply: effects.reply } };
+    worker: { origin: url.origin, route: worker.route }, effects: { labels: effects.labels, reply: effects.reply }, ...(history ? { history } : {}) };
 }
 
 export function triageScope(config: Config, triage: TriageConfig): string {
-  return hashTriage(['issue-triage-v1', config.repos[0]!.slug.toLowerCase(), triage]);
+  // History is an independent read capability, not a new identity for Issue #1 cases or effects.
+  const { history: _history, ...issueTriage } = triage;
+  return hashTriage(['issue-triage-v1', config.repos[0]!.slug.toLowerCase(), issueTriage]);
 }
