@@ -9,6 +9,26 @@ const sha = /^[0-9a-f]{40}$/;
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 const safeText = (s: string) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/@/g, '@\u200b').replace(/https?:\/\/\S+|\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]').slice(0, 1500);
 const activePublications = new Set<string>();
+const evidenceRef = /^sha256:[a-f0-9]{64}$/;
+const hasText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+
+// Prose and paths are data, not Markdown, mentions, or links. Only render bounded
+// excerpts from assessment/independent review, never raw logs or signal.detail.
+function publicationText(value: string, secrets: (string | undefined)[], limit = 400): string {
+  for (const secret of secrets) if (secret) value = value.split(secret).join('[redacted]');
+  return value.replace(/\b(?:https?|ftp):\/\/\S+|\bwww\.\S+/gi, '[redacted URL]')
+    .replace(/\b(?:authorization\s*[:=]\s*(?:bearer|basic)\s+|(?:password|token|api[_-]?key)\s*[:=]\s*)\S+/gi, '[redacted credential]')
+    .replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]')
+    .replace(/<!--|-->/g, '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/@/g, '@\u200b').trim().slice(0, limit);
+}
+
+type PublisherCapabilities = {
+  command: typeof runPublisherCommand;
+  fetch: typeof fetch;
+  env: NodeJS.ProcessEnv;
+  syncDirectory: (dir: string) => Promise<void>;
+};
 class PublicationFault extends Error {}
 function requireThat(ok: unknown, reason: string): asserts ok { if (!ok) throw new PublicationFault(reason); }
 function inside(root: string, path: string) { const r = relative(root, path); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); }
@@ -26,8 +46,13 @@ export function runPublisherCommand(file: string, args: string[], cwd: string, e
   });
 }
 
-export async function publish(config: Config, repo: RepoConfig, signal: Signal, assessment: Assessment, caseId: string, assertOwned: () => void, repair?: Repair, verification?: Verification): Promise<PublishResult> {
+export async function publish(config: Config, repo: RepoConfig, signal: Signal, assessment: Assessment, caseId: string, assertOwned: () => void, repair?: Repair, verification?: Verification, capabilities: PublisherCapabilities = {
+  command: runPublisherCommand, fetch: globalThis.fetch, env: process.env,
+  syncDirectory: async dir => { const d = await open(dir, 'r'); try { await d.sync(); } finally { await d.close(); } },
+}): Promise<PublishResult> {
   const blocked = (reason: string): PublishResult => ({ status: 'blocked', reason });
+  if (config.pilot) return { status: 'recorded', reason: 'Pilot is NO PUBLISH; no remote effects' };
+  const { command, env, syncDirectory } = capabilities;
   if (config.publish !== true) return { status: 'recorded', reason: `Publication disabled; ${assessment.disposition} recorded without writes` };
   if (!config.repos.includes(repo) || signal.repo !== repo.slug || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.slug) || !caseId || caseId.length > 512) return blocked('Repository or case is outside trusted configuration');
   if (assessment.disposition === 'report-only') return { status: 'recorded', reason: 'Report-only assessment; no remote effects' };
@@ -42,7 +67,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     const authorizedPath = resolve(repo.path);
     assertOwned = () => {
       ownerCheck();
-      requireThat(config.publish === true && config.repos.includes(authorizedRepo) && repo.slug === authorizedSlug && signal.repo === authorizedSlug && caseId === authorizedCase && resolve(config.stateDir) === authorizedState && resolve(repo.path) === authorizedPath, 'Publication authority changed');
+      requireThat(!config.pilot && config.publish === true && config.repos.includes(authorizedRepo) && repo.slug === authorizedSlug && signal.repo === authorizedSlug && caseId === authorizedCase && resolve(config.stateDir) === authorizedState && resolve(repo.path) === authorizedPath, 'Publication authority changed');
     };
     assertOwned();
     // No credential discovery or remote requests until repair authority is complete.
@@ -50,19 +75,25 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     if (assessment.disposition === 'repair') {
       requireThat(repair && verification?.passed === true && verification.evidence.length > 0 && assessment.evidence.length > 0 && repo.checks?.length, 'Passing independent verification and suite evidence required');
       requireThat(sha.test(repair.sha) && sha.test(repair.base) && repair.sha !== repair.base && verification.evidence.some(e => e.includes(repair.sha)) && verification.evidence.some(e => e.includes(repair.base)), 'Verification must identify exact distinct candidate and base');
+      const acceptance = assessment.acceptance;
+      requireThat(acceptance?.base === repair.base && [acceptance.scenario, acceptance.expected, acceptance.observed, assessment.rootCause].every(hasText) &&
+        acceptance.expected.trim() !== acceptance.observed.trim() && assessment.evidence.some(hasText), 'Pinned reproduction and evidenced root cause required');
+      const vortex = repair.vortex;
+      if (vortex) requireThat(vortex.candidate === repair.sha && vortex.status === 'passed' && vortex.project === repo.sonarProject &&
+        /^[a-f0-9]{64}$/.test(vortex.diffSha256) && 'evidenceRef' in vortex && typeof vortex.evidenceRef === 'string' && evidenceRef.test(vortex.evidenceRef), 'Invalid candidate-bound Vortex receipt');
       requireThat(!signal.base || signal.base === repair.base, 'Signal base mismatch');
       requireThat(signal.kind !== 'pull-request' || repo.allowPrRepairs === true, 'Pull request repairs disabled');
       requireThat(config.scan && config.sonarUrl && repo.sonarProject, 'Trusted scanner configuration required');
       const url = new URL(config.sonarUrl);
       requireThat(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash, 'Trusted HTTPS Sonar URL required');
-      requireThat(process.env.SONAR_TOKEN && !/[\r\n]/.test(process.env.SONAR_TOKEN), 'Sonar token required');
+      requireThat(env.SONAR_TOKEN && !/[\r\n]/.test(env.SONAR_TOKEN), 'Sonar token required');
       requireThat(isAbsolute(config.scan.file), 'Absolute operator scanner required');
       executable = await realpath(config.scan.file);
       requireThat(!inside(await realpath(repair.worktree), executable) && !inside(await realpath(repo.path), executable), 'Candidate-owned scanner rejected');
       requireThat(!/(?:^|[\\/])(?:node|nodejs|npm|npx|python[\d.]*|ruby|bash|sh|cmd|powershell|pwsh)(?:\.exe)?$/i.test(executable), 'General interpreter scanner rejected');
       requireThat(!config.scan.args.some(a => /sonar\.(?:token|login|password|scanner\.metadataFilePath|projectBaseDir|host\.url|projectKey|branch\.name|scm\.revision|working\.directory)\s*=/i.test(a)), 'Scanner identity overrides rejected');
     }
-    requireThat(process.env.GH_TOKEN && !/[\r\n]/.test(process.env.GH_TOKEN), 'Explicit GitHub token required');
+    requireThat(env.GH_TOKEN && !/[\r\n]/.test(env.GH_TOKEN), 'Explicit GitHub token required');
     const root = await realpath(repo.path);
     const stateRoot = resolve(config.stateDir);
     requireThat(!inside(root, stateRoot), 'Publisher state must be outside the target checkout');
@@ -96,18 +127,18 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       const f = await open(tmp, 'wx', 0o600);
       try { await f.writeFile(JSON.stringify(receipt)); await f.sync(); } finally { await f.close(); }
       assertOwned(); await rename(tmp, `${name}.json`);
-      const d = await open(dir, 'r'); try { await d.sync(); } finally { await d.close(); }
+      await syncDirectory(dir);
     };
-    const ghEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, GH_TOKEN: process.env.GH_TOKEN, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' };
+    const ghEnv: NodeJS.ProcessEnv = { PATH: env.PATH, SystemRoot: env.SystemRoot, HOME: env.HOME, USERPROFILE: env.USERPROFILE, GH_TOKEN: env.GH_TOKEN, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' };
     const api = async (path: string, method = 'GET', fields: Record<string, string | number | boolean> = {}): Promise<any> => {
-      requireThat(path === 'user' || path.startsWith('installation/repositories?') || path === 'installation/repositories' || path === `users/${encodeURIComponent(process.env.NIGHTCREW_GITHUB_BOT_LOGIN ?? '')}` || path.startsWith(`repos/${repo.slug}/` ) || path === `repos/${repo.slug}`, 'GitHub endpoint outside repository');
+      requireThat(path === 'user' || path.startsWith('installation/repositories?') || path === 'installation/repositories' || path === `users/${encodeURIComponent(env.NIGHTCREW_GITHUB_BOT_LOGIN ?? '')}` || path.startsWith(`repos/${repo.slug}/` ) || path === `repos/${repo.slug}`, 'GitHub endpoint outside repository');
       const args = ['api', '--hostname', 'github.com', '--method', method, path];
       for (const [k, v] of Object.entries(fields)) args.push(typeof v === 'string' ? '-f' : '-F', `${k}=${v}`);
       if (method !== 'GET') assertOwned();
-      const text = await runPublisherCommand('gh', args, root, ghEnv);
+      const text = await command('gh', args, root, ghEnv);
       return text ? JSON.parse(text) : null;
     };
-    const expectedBot = process.env.NIGHTCREW_GITHUB_BOT_LOGIN;
+    const expectedBot = env.NIGHTCREW_GITHUB_BOT_LOGIN;
     if (expectedBot) {
       requireThat(/^[A-Za-z0-9-]+\[bot\]$/.test(expectedBot), 'Invalid trusted bot login');
       let member = false;
@@ -184,8 +215,8 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     requireThat(signal.kind !== 'pull-request' || repo.allowPrRepairs === true, 'Pull request repairs disabled');
     const worktree = await realpath(repair.worktree);
     requireThat(!inside(worktree, stateRoot), 'Receipt directory cannot be in candidate checkout');
-    const gitEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
-    const git = (args: string[], env = gitEnv) => runPublisherCommand('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'core.fsmonitor=false', ...args], worktree, env);
+    const gitEnv: NodeJS.ProcessEnv = { PATH: env.PATH, SystemRoot: env.SystemRoot, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
+    const git = (args: string[], env = gitEnv) => command('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'core.fsmonitor=false', ...args], worktree, env);
     const branch = `nightcrew/${principal.id}/${digest(scope).slice(0, 32)}`;
     const baseBranch = repo.defaultBranch ?? info.default_branch;
     requireThat(baseBranch === info.default_branch && baseBranch !== branch && typeof baseBranch === 'string' && /^[\w./-]+$/.test(baseBranch), 'Only configured default target base is supported');
@@ -194,7 +225,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       const rows = await api(`${prefix}/git/matching-refs/heads/${encodeURIComponent(ref)}`);
       requireThat(Array.isArray(rows), 'Cannot reconcile remote ref');
       const exact = rows.filter((r: any) => r.ref === `refs/heads/${ref}`);
-      requireThat(exact.length <= 1, 'Ambiguous remote ref');
+      requireThat(exact.length <= 1 && exact.every((r: any) => r.object?.type === 'commit' && typeof r.object.sha === 'string' && sha.test(r.object.sha)), 'Ambiguous or invalid remote ref');
       return exact[0]?.object?.sha;
     };
     const allowed = repo.allowedPaths;
@@ -209,10 +240,11 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       requireThat((await git(['status', '--porcelain=v1', '--untracked-files=all'])).length === 0, 'Candidate worktree is not clean');
       requireThat((await git(['merge-base', repair.base, repair.sha])) === repair.base, 'Candidate does not descend from pinned base');
       await git(['diff', '--check', `${repair.base}...${repair.sha}`]);
-      const names = (await git(['-c', 'core.quotePath=false', 'diff', '--name-only', '--no-renames', '-z', `${repair.base}...${repair.sha}`])).split('\0').filter(Boolean);
+      const names = (await git(['-c', 'core.quotePath=false', 'diff', '--name-only', '--no-ext-diff', '--no-renames', '-z', `${repair.base}...${repair.sha}`])).split('\0').filter(Boolean);
       requireThat(names.every(p => !/^(?:\.github\/(?:workflows|actions)(?:\/|$)|\.gitmodules$|sonar-project\.properties$)/i.test(p)), 'Workflow runner or scanner security policy changes rejected');
       requireThat(names.length > 0 && names.every(p => pathAllowed(p, allowed!) && pathAllowed(p, assessment.allowedPaths)), 'Changed paths exceed approved scope');
       requireThat(await remoteRef(baseBranch) === repair.base, 'Remote target base moved; reverify candidate');
+      return names;
     };
     await checkCandidate();
     const branchKey = `branch:${branch}:${repair.sha}`;
@@ -221,20 +253,26 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     // Pin the verification receipt to this candidate before staging. A changed candidate
     // requires a new verification, rather than reusing another candidate's success.
     const verificationKey = `verification:${repair.sha}:${repair.base}`;
-    if (!receipt.effects[verificationKey]) {
-      requireThat(verification.evidence.some(e => e.includes(repair.sha)) && verification.evidence.some(e => e.includes(repair.base)), 'Verification evidence must identify exact candidate and base');
-      receipt.effects[verificationKey] = { state: 'done', value: digest(JSON.stringify(verification)) }; await save();
+    const verificationDigest = digest(JSON.stringify(verification));
+    const priorVerification = receipt.effects[verificationKey];
+    if (priorVerification) {
+      requireThat(priorVerification.state === 'done' && priorVerification.value === verificationDigest, 'Independent verification receipt changed');
+    } else {
+      receipt.effects[verificationKey] = { state: 'done', value: verificationDigest }; await save();
     }
     requireThat(config.scan && config.sonarUrl && repo.sonarProject, 'Trusted scanner, project and Sonar endpoint required; no draft workaround');
     const sonar = new URL(config.sonarUrl);
     requireThat(sonar.protocol === 'https:' && !sonar.username && !sonar.password && !sonar.search && !sonar.hash, 'Sonar URL must be trusted HTTPS without credentials');
-    const sonarToken = process.env.SONAR_TOKEN;
+    const sonarToken = env.SONAR_TOKEN;
     requireThat(sonarToken && !/[\r\n]/.test(sonarToken), 'Sonar capability unavailable');
-    const sonarGet = async (endpoint: string, params: Record<string, string>): Promise<any> => {
+    const sonarEndpoint = (endpoint: string, params: Record<string, string>) => {
       const url = new URL(`${sonar.toString().replace(/\/$/, '')}/${endpoint}`);
       requireThat(url.origin === sonar.origin, 'Foreign Sonar request blocked');
       for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-      const response = await fetch(url, { headers: { Authorization: `Basic ${Buffer.from(`${sonarToken}:`).toString('base64')}` }, redirect: 'error', signal: AbortSignal.timeout(30_000) });
+      return url;
+    };
+    const sonarGet = async (url: URL): Promise<any> => {
+      const response = await capabilities.fetch(url, { headers: { Authorization: `Basic ${Buffer.from(`${sonarToken}:`).toString('base64')}` }, redirect: 'error', signal: AbortSignal.timeout(30_000) });
       requireThat(response.ok, 'Sonar API capability unavailable');
       const text = await response.text(); requireThat(text.length < 2_000_000, 'Sonar response too large'); return JSON.parse(text);
     };
@@ -253,7 +291,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       receipt.effects[scanKey] = { state: 'pending' }; await save();
       await checkCandidate();
       assertOwned();
-      await runPublisherCommand(scannerExecutable, [...config.scan.args, `-Dsonar.scanner.metadataFilePath=${taskFile}`, `-Dsonar.host.url=${sonar.toString().replace(/\/$/, '')}`, `-Dsonar.projectKey=${repo.sonarProject}`, `-Dsonar.branch.name=${branch}`, `-Dsonar.scm.revision=${repair.sha}`, '-Dsonar.working.directory=.scannerwork'], worktree, { ...gitEnv, SONAR_TOKEN: sonarToken }, config.scan.timeoutMs ?? 300_000);
+      await command(scannerExecutable, [...config.scan.args, `-Dsonar.scanner.metadataFilePath=${taskFile}`, `-Dsonar.host.url=${sonar.toString().replace(/\/$/, '')}`, `-Dsonar.projectKey=${repo.sonarProject}`, `-Dsonar.branch.name=${branch}`, `-Dsonar.scm.revision=${repair.sha}`, '-Dsonar.working.directory=.scannerwork'], worktree, { ...gitEnv, SONAR_TOKEN: sonarToken }, config.scan.timeoutMs ?? 300_000);
       scan = receipt.effects[scanKey];
     }
     if (!scan.value) {
@@ -268,18 +306,19 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     }
     const taskId = (scan.value as { taskId: string }).taskId;
     requireThat(/^[\w-]+$/.test(taskId), 'Invalid persisted scan task');
-    const task = (await sonarGet('api/ce/task', { id: taskId })).task;
+    const task = (await sonarGet(sonarEndpoint('api/ce/task', { id: taskId }))).task;
     requireThat(task?.id === taskId && task.componentKey === repo.sonarProject, 'Sonar task project mismatch');
     if (task.status === 'PENDING' || task.status === 'IN_PROGRESS') return { status: 'waiting', reason: 'Exact scanner task pending; no PR created' };
-    requireThat(task.status === 'SUCCESS' && typeof task.analysisId === 'string', 'Sonar task failed or analysis missing');
-    const analysisRows = await sonarGet('api/project_analyses/search', { project: repo.sonarProject, branch, ps: '100' });
+    requireThat(task.status === 'SUCCESS' && typeof task.analysisId === 'string' && /^[\w-]+$/.test(task.analysisId), 'Sonar task failed or analysis missing');
+    const analysisRows = await sonarGet(sonarEndpoint('api/project_analyses/search', { project: repo.sonarProject, branch, ps: '100' }));
     requireThat(Array.isArray(analysisRows.analyses) && analysisRows.analyses.some((a: any) => a.key === task.analysisId && a.revision === repair.sha), 'Sonar analysis revision mismatch or unavailable');
-    const gate = await sonarGet('api/qualitygates/project_status', { analysisId: task.analysisId });
+    const analysisUrl = sonarEndpoint('api/qualitygates/project_status', { analysisId: task.analysisId });
+    const gate = await sonarGet(analysisUrl);
     requireThat(gate.projectStatus?.status === 'OK' && Array.isArray(gate.projectStatus.conditions) && gate.projectStatus.conditions.length > 0 && gate.projectStatus.conditions.every((c: any) => c.status === 'OK' || c.status === 'NOT_COMPUTED'), 'Sonar quality gate missing or failed');
     scan.state = 'done'; await save();
     // Scanner metadata is normally ignored. Any tracked or untracked candidate changes
     // are still disqualifying; never clean or commit them on behalf of the scanner.
-    await checkCandidate();
+    const verifiedPaths = await checkCandidate();
     const token = ghEnv.GH_TOKEN!;
     requireThat(token.length > 0 && !/[\r\n]/.test(token), 'Scoped GitHub credential unavailable');
     await effect(branchKey, async () => {
@@ -306,8 +345,16 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       return p;
     };
     const pr = await effect(prKey, findPR, async () => {
-      await checkCandidate(); requireThat(await remoteRef(branch) === repair.sha, 'Candidate branch changed before PR creation');
-      const body = `## Repro\n${safeText(signal.title)}\n\n## Cause\n${safeText(assessment.reason)}\n\n## Fix\nPinned candidate ${repair.sha} against ${repair.base}.\n\n## Verification\n${safeText(verification.reason)}\nIndependent verification recorded for exact candidate/base. Sonar task ${taskId}, analysis ${safeText(task.analysisId)}: quality gate OK.\n\n${marker}`;
+      const changedPaths = await checkCandidate(); requireThat(await remoteRef(branch) === repair.sha, 'Candidate branch changed before PR creation');
+      requireThat(JSON.stringify(changedPaths) === JSON.stringify(verifiedPaths), 'Candidate paths changed after analysis');
+      const text = (value: string, limit?: number) => publicationText(value, [token, sonarToken, env.SONAR_TOKEN], limit);
+      const acceptance = assessment.acceptance!;
+      const body = [
+        `## Repro\n${text(signal.title, 200)}\nScenario: ${text(acceptance.scenario)}\nExpected: ${text(acceptance.expected)}\nObserved on pinned base ${repair.base}: ${text(acceptance.observed)}`,
+        `## Cause\n${text(assessment.rootCause!)}`,
+        `## Fix\nCandidate ${repair.sha} changes ${changedPaths.length} file(s):\n${changedPaths.map(p => `- \`${text(p, 200).replace(/`/g, "'")}\``).join('\n')}`,
+        `## Verification\n${text(verification.reason)}\nIndependent verification covers exact candidate and base.\nSonar task ${taskId}, analysis ${text(task.analysisId, 100)}: quality gate OK.${repair.vortex ? `\nVortex evidence: ${repair.vortex.evidenceRef}` : ''}`,
+        marker].join('\n\n');
       return api(`${prefix}/pulls`, 'POST', { title: `NightCrew: ${safeText(signal.title).slice(0, 180)}`, head: branch, base: baseBranch, body, draft: false, maintainer_can_modify: false });
     }) as { html_url?: string };
     requireThat(typeof pr.html_url === 'string' && pr.html_url.startsWith(`https://github.com/${repo.slug}/pull/`), 'Invalid PR receipt URL');

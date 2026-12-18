@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, realpath, mkdir, readFile, rm } from 'node:fs/promises';
-import { resolve, relative, join, isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { lstat, realpath, mkdir, mkdtemp, readFile, rm, rename, writeFile } from 'node:fs/promises';
+import { resolve, relative, join, isAbsolute, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runWorker, sourcePath, workerRequest, workerRoles, type Binding, type Contents } from './repair-worker-linux.ts';
 
 const LIMIT = 128 * 1024;
 const SHA = /^[a-f0-9]{40}$/;
@@ -34,15 +35,16 @@ async function canonical(v: unknown): Promise<string> {
 const ENV = { LANG: 'C', LC_ALL: 'C', PATH: '/usr/bin:/bin', HOME: '/nonexistent',
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
 // Resolve only after close: killing a process is not evidence that it stopped.
-async function run(file: string, args: string[], cwd: string, input = '', timeout = 120000) {
+async function run(file: string, args: string[], cwd: string, input = '', timeout = 120000, env: NodeJS.ProcessEnv = ENV) {
   return new Promise<{ code: number; stdout: string; stderr: string }>((accept, reject) => {
-    const child = spawn(file, args, { cwd, env: ENV, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '', failure = false;
+    const child = spawn(file, args, { cwd, env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const stdout: Buffer[] = [], stderr: Buffer[] = [];
+    let bytes = 0, failure = false;
     const kill = () => { failure = true; if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* close still required */ } } };
     const timer = setTimeout(kill, timeout);
     const collect = (b: Buffer, err: boolean) => {
-      if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) + b.length > LIMIT) kill();
-      else if (err) stderr += b.toString(); else stdout += b.toString();
+      if ((bytes += b.length) > LIMIT) kill();
+      else (err ? stderr : stdout).push(b);
     };
     child.stdout.on('data', b => collect(b, false)); child.stderr.on('data', b => collect(b, true));
     child.stdin.on('error', () => {});
@@ -54,19 +56,102 @@ async function run(file: string, args: string[], cwd: string, input = '', timeou
       if (child.pid) { try { process.kill(-child.pid, 0); alive = true; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') alive = true; } }
       if (alive) kill();
       if (failure || alive || signal || code === null) reject(Error('Process termination not proven'));
-      else accept({ code, stdout, stderr });
+      else accept({ code, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
     });
     child.stdin.end(input);
   });
 }
 const gitFlags = ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false'];
-async function git(root: string, args: string[]) {
-  const r = await run('/usr/bin/git', [...gitFlags, ...args], root);
+async function git(root: string, args: string[], input = '', index?: string, timeout = 120_000) {
+  const r = await run('/usr/bin/git', [...gitFlags, ...args], root, input, timeout, index ? { ...ENV, GIT_INDEX_FILE: index } : ENV);
   if (r.code) throw Error('Trusted Git failed');
   return r.stdout;
 }
 function digest(v: unknown) { return createHash('sha256').update(JSON.stringify(v)).digest('hex'); }
-export async function execute(request: unknown) {
+async function privateDirectory(path: string) {
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o777) !== 0o700 || await realpath(path) !== path) throw Error('Private worker state required');
+}
+
+export function parseWorkerTreeEntry(line: string) {
+  const header = /^(100644|100755) blob ([a-f0-9]{40})\t/.exec(line);
+  if (!header || line.length > LIMIT) throw Error('Target tree has unsupported entries');
+  const path = line.slice(header[0].length);
+  if (!path) throw Error('Target tree has unsupported entries');
+  // ls-tree -z supports whitespace (including newlines) in names, but never NUL.
+  for (const character of path) if (character.codePointAt(0) === 0) throw Error('Target tree has unsupported entries');
+  return { path, mode: header[1], oid: header[2] };
+}
+
+function workerContents(root: string, caseRoot: string, bind: Binding, revision: string): Contents {
+  const modelGit = (args: string[], input?: string, index?: string) => git(root, args, input, index, 6_000);
+  const entries = async (commit: string) => {
+    const lines = (await modelGit(['ls-tree', '--full-tree', '-r', '-z', commit])).split('\0').filter(Boolean);
+    if (lines.length > 240) throw Error('Target tree exceeds pilot bound');
+    const files = new Map<string, { mode: string; oid: string }>();
+    for (const line of lines) {
+      const { path, mode, oid } = parseWorkerTreeEntry(line);
+      files.set(path, { mode, oid });
+    }
+    return files;
+  };
+  const clean = async () => {
+    if ((await modelGit(['rev-parse', 'HEAD'])).trim() !== bind.base ||
+        await modelGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'])) throw Error('Worker needs a clean pinned case');
+  };
+  return {
+    async context() {
+      const head = (await modelGit(['rev-parse', 'HEAD'])).trim();
+      if (head !== revision || await modelGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'])) throw Error('Model context must be a clean pinned snapshot');
+      const context: Record<string, string> = Object.create(null);
+      let bytes = 0;
+      for (const [path, file] of await entries(head)) {
+        if (!sourcePath(path) || !/\.(?:[mc]?[jt]s|tsx|jsx|py|go|rs|java|cs|rb|md|txt)$/i.test(path) || /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/i.test(path)) continue;
+        const content = await modelGit(['cat-file', 'blob', file.oid]);
+        if (content.includes('\0') || content.includes('\ufffd') || (bytes += Buffer.byteLength(content) + Buffer.byteLength(path)) > 72 * 1024) {
+          throw Error('Model source snapshot exceeds text bound');
+        }
+        context[path] = content;
+      }
+      return context;
+    },
+    async stage(edits) {
+      await clean();
+      const files = await entries(bind.base), dir = await mkdtemp(join(caseRoot, 'patch-')), index = join(dir, 'index');
+      const discard = () => rm(dir, { recursive: true, force: true });
+      try {
+        await modelGit(['read-tree', bind.base], '', index);
+        const destinations: { temp: string; path: string }[] = [];
+        for (const [ordinal, edit] of edits.entries()) {
+          if (!sourcePath(edit.path) || !bind.scope.includes(edit.path)) throw Error('Edit is outside broker path scope');
+          const p = join(root, edit.path), parent = dirname(p), baseFile = files.get(edit.path);
+          if (await realpath(parent) !== parent || !(await lstat(parent)).isDirectory()) throw Error('Target parent must be an existing ordinary directory');
+          const st = await lstat(p).catch(e => { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw e; });
+          if (baseFile ? baseFile.mode !== '100644' || !st?.isFile() || st.nlink !== 1 || (st.mode & 0o111) !== 0 : st !== undefined) throw Error('Unsafe repair destination');
+          const oid = (await modelGit(['hash-object', '-w', '--no-filters', '--stdin'], edit.content)).trim();
+          if (!SHA.test(oid) || oid === baseFile?.oid) throw Error('Invalid or unchanged replacement');
+          await modelGit(['update-index', '--add', '--cacheinfo', '100644', oid, edit.path], '', index);
+          const temp = join(dir, 'file-' + ordinal);
+          await writeFile(temp, edit.content, { mode: 0o644, flag: 'wx' });
+          destinations.push({ temp, path: p });
+        }
+        const diff = ['--cached', '--no-ext-diff', '--no-textconv', '--no-renames', bind.base, '--'];
+        await modelGit(['diff', '--check', ...diff], '', index);
+        const changed = (await modelGit(['diff', '--name-only', '-z', ...diff], '', index)).split('\0').filter(Boolean);
+        const patch = await modelGit(['diff', '--binary', '--full-index', ...diff], '', index);
+        if (changed.length !== edits.length || changed.some(p => !edits.some(e => e.path === p)) || !patch || Buffer.byteLength(patch) > 96 * 1024) {
+          throw Error('Independently staged patch does not match edit scope');
+        }
+        return { patch, discard, async apply() {
+          await clean();
+          for (const { temp, path } of destinations) await rename(temp, path);
+        } };
+      } catch (e) { await discard(); throw e; }
+    },
+  };
+}
+
+export async function execute(request: unknown, underRepairLock = false): Promise<unknown> {
   if (process.platform !== 'linux') throw Error('Linux confinement required');
   const t = object(request);
   const state = await canonical(t.stateDir);
@@ -74,10 +159,12 @@ export async function execute(request: unknown) {
   const st = await lstat(policyPath);
   if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o022) || st.uid !== process.getuid!()) throw Error('Policy ownership required');
   const policy = object(JSON.parse(await readFile(policyPath, 'utf8')));
-  keys(policy, ['protocol', 'broker', 'brokerArgs', 'localProof', 'repos']);
+  keys(policy, ['protocol', 'broker', 'brokerArgs', 'localProof', 'repos', 'repairWorker']);
   if (policy.protocol !== 'nightcrew-v1' || policy.localProof !== true) throw Error('Invalid policy');
-  const repo = object(object(policy.repos)[text(t.repoSlug)]);
-  keys(repo, ['path', 'base', 'paths', 'consent', 'regression', 'checks', 'historicalGood', 'suspectLimit', 'duplicates', 'uiPaths', 'routes', 'browser', 'nonUiReason']);
+  const repos = object(policy.repos), slug = text(t.repoSlug);
+  if (!Object.hasOwn(repos, slug)) throw Error('Unapproved repository');
+  const repo = object(repos[slug]);
+  keys(repo, ['path', 'base', 'paths', 'consent', 'regression', 'checks', 'historicalGood', 'suspectLimit', 'duplicates', 'uiPaths', 'routes', 'browser', 'nonUiReason', 'regressionTestPaths']);
   if (!SHA.test(text(repo.base))) throw Error('Pinned base required');
   for (const p of array(repo.paths)) if (!p || isAbsolute(p) || p.includes('\\') || p.split('/').some(s => !s || s === '.' || s === '..' || /^(\.git|\.tirion|\.agents|\.omega|\.env.*|.*\.(pem|key|p12)|credentials.*)$/i.test(s))) throw Error('Unsafe scope');
   const source = await canonical(repo.path);
@@ -87,10 +174,46 @@ export async function execute(request: unknown) {
   const root = await canonical(t.root);
   const role = text(t.role);
   const receipt = (code: number, result: unknown) => ({ protocol: 'nightcrew-v1', isolated: true, network: 'denied', secrets: 'none', production: 'denied', treeStopped: true, code, stdout: '', stderr: '', result });
-  if (role === 'preflight') {
-    if (root !== source || t.publishing !== false) throw Error('Invalid pilot preflight');
-    // This broker can run isolated checks but cannot attest the model transport or Vortex.
-    return receipt(1, { modelTransport: 'unavailable', vortex: 'unavailable' });
+  if (workerRoles.some(r => r === role)) {
+    const raw = object(policy.repairWorker);
+    if (t.workerBinding !== digest(raw) || Object.keys(repos).length !== 1 || raw.repo !== slug || typeof raw.issue !== 'number' || !Number.isSafeInteger(raw.issue) ||
+        array(repo.uiPaths).length || array(repo.routes).length || repo.browser !== undefined || !text(repo.nonUiReason) ||
+        inside(state, source) || inside(source, state) || state === source) throw Error('One separately authorized non-UI worker repository required');
+    const bind: Binding = { repo: slug, issue: raw.issue, project: text(raw.project), base: text(repo.base), scope: array(repo.paths) };
+    for (const value of [raw.executable, raw.podmanHome, raw.runtimeDir, raw.gatewayTokenFile, raw.vortexTokenFile]) {
+      if (value === undefined) continue;
+      const path = await canonical(value);
+      if (path === source || inside(source, path) || path === repairRoot || inside(repairRoot, path)) throw Error('Worker provisioning must be outside the case and source trees');
+    }
+    await privateDirectory(state);
+    await privateDirectory(join(state, 'repair'));
+    await privateDirectory(repairRoot);
+    const task = workerRequest(t, bind, raw.executable, repairRoot, root);
+    if (role === 'preflight' ? root !== source : role === 'reconcile' ? root !== repairRoot :
+        !inside(repairRoot, root) || (role === 'ask' && !/^baseline-[\w-]{1,100}$/.test(relative(repairRoot, root))) ||
+        (role === 'review' && !/^verify-[\w-]{1,100}$/.test(relative(repairRoot, root)))) throw Error('Unowned model role checkout');
+    const modelLock = join(repairRoot, 'model.flock');
+    if (!underRepairLock) {
+      const out = await run('/usr/bin/flock', ['--exclusive', '--nonblock', '--no-fork', modelLock,
+        process.execPath, fileURLToPath(import.meta.url), 'nightcrew-v1', '--under-repair-lock'], '/', JSON.stringify(t), 280_000);
+      if (out.code !== 0) throw Error('Repair worker unavailable or attempt needs reconciliation');
+      return JSON.parse(out.stdout);
+    }
+    // The argument only says the caller intends to hold the lock. A competing nonblocking
+    // lock attempt must be refused, otherwise direct invocation would bypass serialization.
+    const probe = await run('/usr/bin/flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '73', modelLock, '/bin/true'], '/', '', 5_000);
+    if (probe.code !== 73) throw Error('Repair worker lock is not held');
+    if (task.worktree) {
+      if (await canonical(task.worktree) !== task.worktree) throw Error('Invalid case path');
+      const checkpoint = object(JSON.parse(await readFile(task.worktree + '.json', 'utf8')));
+      const proof = object(JSON.parse(await readFile(join(repairRoot, task.key + '.json'), 'utf8')));
+      const baseline = object(proof.baseline);
+      if (checkpoint.phase !== 'started' || checkpoint.key !== task.key || checkpoint.worktree !== task.worktree || proof.key !== task.key ||
+          proof.base !== bind.base || JSON.stringify(proof.scope) !== JSON.stringify(bind.scope) || baseline.sha !== bind.base ||
+          baseline.outcome !== 'assertion-failed' || baseline.expected === baseline.observed) throw Error('Worker attempt not admitted');
+    }
+    const revision = role === 'review' ? text(task.data?.sha) : bind.base;
+    return receipt(0, await runWorker(raw, task, bind, workerContents(root, repairRoot, bind, revision), run));
   }
   if (role === 'snapshot') {
     const src = await canonical(t.source);
@@ -152,9 +275,6 @@ export async function execute(request: unknown) {
     if (!entry) throw Error('Duplicate not confirmed');
     return receipt(0, { sameRootCause: true, canonicalIssue: object(t.canonical).number, reportDigest: entry.reportDigest, canonicalDigest: entry.canonicalDigest, evidence: text(entry.evidence) });
   }
-  // Stock CLI flags do not attest credential isolation from native tools or reject
-  // checkout-local plugins/settings. Refuse rather than invent a secure transport.
-  if (['ask', 'review', 'build', 'reconcile'].includes(role)) throw Error('Installed Tirion protected model-transport confinement is not proven; model execution disabled');
   throw Error('Unknown role');
 }
 async function sandbox(source: string, output: string | undefined, file: string, args: string[], clone: boolean, timeout = 120000, route?: string, sha?: string) {
@@ -174,10 +294,13 @@ async function sandbox(source: string, output: string | undefined, file: string,
 }
 async function main() {
   try {
-    if (process.argv.length !== 3 || process.argv[2] !== 'nightcrew-v1') throw Error('Invalid protocol');
-    let input = '';
-    for await (const chunk of process.stdin) { input += chunk; if (Buffer.byteLength(input) > LIMIT) throw Error('Request limit'); }
-    process.stdout.write(JSON.stringify(await execute(JSON.parse(input))));
+    const underRepairLock = process.argv.length === 4 && process.argv[3] === '--under-repair-lock';
+    if ((process.argv.length !== 3 && !underRepairLock) || process.argv[2] !== 'nightcrew-v1') throw Error('Invalid protocol');
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of process.stdin) { if ((bytes += chunk.length) > LIMIT) throw Error('Request limit'); chunks.push(chunk); }
+    const input = new TextDecoder('utf8', { fatal: true }).decode(Buffer.concat(chunks));
+    process.stdout.write(JSON.stringify(await execute(JSON.parse(input), underRepairLock)));
   } catch { process.stderr.write('Broker rejected request or could not prove confinement\n'); process.exitCode = 1; }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) void main();

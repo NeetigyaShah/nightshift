@@ -23,7 +23,7 @@ const services: Services = {
   assess: phase === 'resume' ? forbidden : async () => ({ disposition: 'repair', reason: 'Fixture failure', rootCause: 'Fixture cause',
     acceptance: { base, expected: 'new', observed: 'old', scenario: 'fixture' }, evidence: ['fixture'], allowedPaths: ['src/example.ts'] }),
   repair: phase === 'resume' ? forbidden : async () => ({ base, sha, worktree: root,
-    vortex: { candidate: sha, project: 'fixture', diffSha256: 'c'.repeat(64), status: 'passed' } }),
+    vortex: { candidate: sha, project: 'fixture', diffSha256: 'c'.repeat(64), status: 'passed', evidenceRef: `sha256:${'d'.repeat(64)}` } }),
   verify: async (_config, _repo, _signal, _assessment, candidate) => {
     if (candidate.sha !== sha) throw new Error('Candidate changed across restart');
     if (phase === 'interrupt') {
