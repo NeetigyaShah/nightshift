@@ -16,9 +16,14 @@ function clean(v: unknown, max = 3000): string {
     .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/g, 'https://[redacted]@')
     .replace(/[\u0000-\u0008\u000b-\u001f]/g, '').slice(0, max);
 }
+// Preserve the existing UTF-16 order: locale-dependent ordering would change persisted delivery IDs.
+function compareKeys(left: string, right: string): number {
+  if (left < right) return -1;
+  return left > right ? 1 : 0;
+}
 function canonical(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
-  if (object(v)) return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
+  if (object(v)) return `{${Object.keys(v).sort(compareKeys).map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
   return JSON.stringify(v) ?? 'null';
 }
 const hash = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex').slice(0, 24);
@@ -176,7 +181,7 @@ export async function configuration(repo: RepoConfig, includeLocalScalars = fals
     if (depth > 24 || changes.length >= 200) throw new Error('Config snapshot exceeds depth 24 or 200 changed paths; narrow snapshot');
     if (hasDesired === hasActual && canonical(desired) === canonical(actual)) return;
     if (hasDesired && hasActual && object(desired) && object(actual)) {
-      for (const key of [...new Set([...Object.keys(desired), ...Object.keys(actual)])].sort()) {
+      for (const key of [...new Set([...Object.keys(desired), ...Object.keys(actual)])].sort(compareKeys)) {
         if (/\r|\n|\0/.test(key) || key.length > 120) throw new Error('Snapshot contains unsupported config path keys');
         // Secret-bearing subtrees are represented only by their safe parent path.
         if (/secret|password|token|credential|private.?key/i.test(key)) {
