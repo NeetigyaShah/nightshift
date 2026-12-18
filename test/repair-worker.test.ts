@@ -83,6 +83,8 @@ test('effective isolation inspection rejects extra binds, network, privilege, wr
   assert.throws(() => inspect({ ...info, Image: 'latest' }));
   assert.throws(() => inspect({ ...info, Config: { ...info.Config, User: '1000:1000' } }));
   assert.throws(() => inspect({ ...info, Mounts: [...info.Mounts, { Type: 'bind', Source: '/home/operator', Destination: '/home' }] }));
+  inspect({ ...info, Mounts: [...info.Mounts, { Type: 'tmpfs', Destination: '/run/nightcrew-repair' }] });
+  assert.throws(() => inspect({ ...info, Mounts: [...info.Mounts, { Type: 'tmpfs', Destination: '/tmp' }] }));
 });
 
 async function fixture(t: TestContext, options: { interrupt?: boolean; wrongDigest?: boolean; scopeMiss?: boolean; cannotStop?: boolean;

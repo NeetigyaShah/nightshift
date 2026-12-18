@@ -61,9 +61,9 @@ function redactUrlCredentials(value: string): string {
     if (char === 'h' || char === 'H') {
       const prefix = value.slice(i, i + 8).toLowerCase();
       const length = prefix === 'https://' ? 8 : prefix.startsWith('http://') ? 7 : 0;
-      if (length) { authority = i + length; colon = -1; i = authority - 1; continue; }
+      if (length) { authority = i + length; colon = -1; continue; }
     }
-    if (authority < 0) continue;
+    if (authority < 0 || i < authority) continue;
     if (char === '@') {
       if (colon > authority && colon < i - 1) {
         chunks.push(value.slice(copied, authority), '[redacted]@');

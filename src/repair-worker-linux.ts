@@ -218,17 +218,18 @@ const proc = await readFile('/proc/self/status', 'utf8');
 const read = async path => (await readFile(path, 'utf8')).trim();
 const interfaces = await readdir('/sys/class/net');
 const [containerUid, hostUid] = (await read('/proc/self/uid_map')).split(/\\s+/);
-const tmp = await stat('/tmp');
+const tmp = await stat('/run/nightcrew-repair');
 if (!/^NoNewPrivs:\\s*1$/m.test(proc) || !/^Seccomp:\\s*2$/m.test(proc) || !/^CapEff:\\s*0+$/m.test(proc) ||
     interfaces.length !== 1 || interfaces[0] !== 'lo' || process.getuid() !== 0 || process.geteuid() !== 0 ||
     containerUid !== '0' || !/^[1-9][0-9]*$/.test(hostUid) || !tmp.isDirectory() || tmp.uid !== process.geteuid() ||
-    (tmp.mode & 0o7777) !== 0o700 || (await statfs('/tmp')).type !== 0x01021994 ||
+    (tmp.mode & 0o7777) !== 0o700 || (await statfs('/run/nightcrew-repair')).type !== 0x01021994 ||
     await read('/sys/fs/cgroup/pids.max') !== '64' || await read('/sys/fs/cgroup/memory.max') !== '536870912' ||
     await read('/sys/fs/cgroup/cpu.max') !== '100000 100000') process.exit(1);
-await access('/tmp', constants.R_OK | constants.W_OK | constants.X_OK);
-await mkdir('/tmp/work', { mode: 0o700 });
-await mkdir('/tmp/home/.tirion/config', { recursive: true, mode: 0o700 });
-await copyFile('/opt/repair/user-settings.toml', '/tmp/home/.tirion/config/user-settings.toml');
+await access('/run/nightcrew-repair', constants.R_OK | constants.W_OK | constants.X_OK);
+await mkdir('/run/nightcrew-repair/work', { mode: 0o700 });
+await mkdir('/run/nightcrew-repair/tmp', { mode: 0o700 });
+await mkdir('/run/nightcrew-repair/home/.tirion/config', { recursive: true, mode: 0o700 });
+await copyFile('/opt/repair/user-settings.toml', '/run/nightcrew-repair/home/.tirion/config/user-settings.toml');
 const bridge = createServer(client => {
   const upstream = createConnection('/broker/model.sock');
   client.on('error', () => upstream.destroy());
@@ -239,8 +240,9 @@ const bridge = createServer(client => {
 });
 bridge.maxConnections = 4;
 await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(8765, '127.0.0.1', resolve); });
-const tirion = spawn('/opt/repair/tirion', process.argv.slice(1), { stdio: 'inherit', cwd: '/tmp/work',
-  env: { HOME: '/tmp/home', TIRION_HOME: '/tmp/home/.tirion', PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } });
+const tirion = spawn('/opt/repair/tirion', process.argv.slice(1), { stdio: 'inherit', cwd: '/run/nightcrew-repair/work',
+  env: { HOME: '/run/nightcrew-repair/home', TIRION_HOME: '/run/nightcrew-repair/home/.tirion',
+    TMPDIR: '/run/nightcrew-repair/tmp', PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } });
 tirion.once('error', () => process.exit(1));
 tirion.once('close', code => process.exit(code ?? 1));
 `;
@@ -261,7 +263,7 @@ export function inspectIsolation(value: unknown, name: string, id: string, image
       !Array.isArray(i.Mounts)) throw Error('Effective container isolation invalid');
   const mounts = i.Mounts.map(obj);
   const socket = mounts.filter(m => m.Type === 'bind' && m.Source === bind && m.Destination === '/broker' && m.RW === false);
-  if (socket.length !== 1 || mounts.some(m => m !== socket[0] && (m.Type !== 'tmpfs' || m.Destination !== '/tmp'))) throw Error('Unexpected effective worker mounts');
+  if (socket.length !== 1 || mounts.some(m => m !== socket[0] && (m.Type !== 'tmpfs' || m.Destination !== '/run/nightcrew-repair'))) throw Error('Unexpected effective worker mounts');
 }
 
 async function createRuntime(raw: Obj, command: Command) {
@@ -317,9 +319,9 @@ async function createRuntime(raw: Obj, command: Command) {
         '--userns=private', '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private', '--user=0:0',
         '--pids-limit=64', '--memory=512m', '--memory-swap=512m', '--cpu-period=100000', '--cpu-quota=100000', '--shm-size=16m',
         '--timeout=110', '--log-driver=none', '--http-proxy=false', '--unsetenv-all', '--no-hosts', '--image-volume=ignore',
-        '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=48m,mode=0700,uid=0,gid=0', '--hooks-dir=' + hooks,
+        '--tmpfs=/run/nightcrew-repair:rw,nosuid,nodev,noexec,size=48m,mode=0700,uid=0,gid=0', '--hooks-dir=' + hooks,
         '-v', `${bind}:/broker:ro,Z`, '--entrypoint=/usr/local/bin/node', image,
-        '--input-type=module', '-e', imageEntry, '--', '--mode', role === 'build' ? 'build' : 'ask', '--cd', '/tmp/work',
+        '--input-type=module', '-e', imageEntry, '--', '--mode', role === 'build' ? 'build' : 'ask', '--cd', '/run/nightcrew-repair/work',
         '--prompt', '-', '--format', 'result-json', '--output-schema', JSON.stringify(schema), '--output-schema-retries', '0',
         '--prompt-permission-mode', 'fail-on-ask', '--deny-tool=*', '--no-subagents', '--no-memory-auto-save', '--allow-network=deny',
         '--shell-sandbox', 'required', '--ephemeral', '--timeout', '100', '--max-output-tokens', '4096', '--max-model-requests', role === 'preflight' ? '1' : '4'], 7000);
