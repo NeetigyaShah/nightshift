@@ -30,6 +30,10 @@ export type IntakeEvent = Readonly<
 >;
 
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+// The parser allows 10,000 rows. Each normalized row serializes to less
+// than 2,700 code units (including six units per path character if escaped),
+// plus bounded page metadata and scope. Any accepted inventory must fit.
+const maxCheckpointChars = 28_000_000;
 const token = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 160 && !/[^A-Za-z0-9_.:-]/u.test(v);
 function identify(v: unknown): Identity | undefined {
   if (!object(v)) return undefined;
@@ -67,7 +71,7 @@ export function restoreSonarInventory(expected: unknown, json: string): IntakeSt
   const initial = beginSonarInventory(expected);
   if (!initial.anchor) return initial;
   const invalid = () => held(initial, 'invalid-checkpoint');
-  if (typeof json !== 'string' || json.length > 12_000_000) return invalid();
+  if (typeof json !== 'string' || json.length > maxCheckpointChars) return invalid();
   let saved: unknown;
   try { saved = JSON.parse(json); } catch { return invalid(); }
   if (!object(saved) || !same(saved.anchor, initial.anchor) || !Array.isArray(saved.pages) ||
