@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { advanceSonarInventory as advance, beginSonarInventory as begin, completedSonarInventory as completed,
-  restoreSonarInventory as restore, type IntakeState } from '../src/sonar-intake-evidence.ts';
+  restoreSonarInventory as restore, selectSonarFinding, type IntakeState } from '../src/sonar-intake-evidence.ts';
 
 const anchor = { repository: 'demo/repo', instance: 'sonar', project: 'demo', branch: 'work/repair-DOT',
   sha: 'a'.repeat(40), analysisId: 'analysis-1' };
@@ -74,8 +74,7 @@ test('tampered or stale checkpoints cannot authorize completion', () => {
   assert.equal(begin({ ...anchor, repository: 'bad' }).reason, 'invalid-scope');
 });
 
-test('eligibility uses explicit operator scope, ranks deterministically and never infers a safe rule', async () => {
-  const { selectSonarFinding } = await import('../src/sonar-intake-evidence.ts');
+test('eligibility uses explicit operator scope, ranks deterministically and never infers a safe rule', () => {
   const policy = { rules: ['ts:S1', 'ts:S2'], impacts: ['LOW'], paths: ['src/demo.ts'] };
   const findings = [row('z'), { ...row('a'), rule: 'ts:S2' }, row('b'),
     { ...row('no-rule'), rule: 'ts:S9' }, { ...row('no-live'), status: 'accepted' },
@@ -93,4 +92,27 @@ test('eligibility uses explicit operator scope, ranks deterministically and neve
     assert.equal(result.selected?.key, 'b');
     assert.deepEqual(result.excluded.map(e => e.reason), ['rule-not-approved', 'not-open', 'path-not-approved', 'missing-source-context', 'impact-not-approved']);
   }
+});
+
+test('a contradictory replay after completion revokes eligibility, but an identical replay does not', () => {
+  const done = confirm(receive(first(), page(2)));
+  assert.equal(receive(done, page(1)), done);
+  const corrected = { ...page(1), findings: [{ ...row('1'), status: 'resolved' }] };
+  const disputed = receive(done, corrected);
+  assert.equal(disputed.reason, 'conflicting-replay');
+  assert.equal(completed(disputed), undefined);
+  assert.deepEqual(selectSonarFinding(disputed, anchor, {
+    rules: ['ts:S1'], impacts: ['LOW'], paths: ['src/demo.ts'],
+  }), { status: 'held', reason: 'inventory-unproven' });
+  assert.equal(receive(done, page(1), anchor, changed).reason, 'snapshot-changed');
+  assert.equal(receive(done, {}).reason, 'invalid-page');
+});
+
+test('backoff defers new pages but does not hide a contradiction in a saved page', () => {
+  const waiting = advance(first(), { kind: 'provider-error', status: 503 }, 5);
+  assert.equal(receive(waiting, page(1)), waiting);
+  assert.equal(receive(waiting, page(2)), waiting);
+  const contradicted = receive(waiting, { ...page(1), findings: [{ ...row('1'), status: 'resolved' }] });
+  assert.equal(contradicted.reason, 'conflicting-replay');
+  assert.equal(completed(advance(contradicted, { kind: 'confirm', current: anchor }, 1006)), undefined);
 });

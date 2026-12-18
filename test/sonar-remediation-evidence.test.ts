@@ -48,7 +48,7 @@ function setFindings(scan: Scan, findings: Finding[]) {
   scan.pages = [{ analysisId: scan.id, index: 1, pageSize: Math.max(1, findings.length), total: findings.length, findings }];
 }
 const run = (f: ReturnType<typeof fixture>) => decideSonarRemediation(f.scope, f.evidence);
-const expect = (f: ReturnType<typeof fixture>, outcome: string, reason: string) => {
+const assertRemediationDecision = (f: ReturnType<typeof fixture>, outcome: string, reason: string) => {
   const d = run(f);
   assert.equal(d.outcome, outcome);
   assert.equal(d.reason, reason);
@@ -58,13 +58,13 @@ const expect = (f: ReturnType<typeof fixture>, outcome: string, reason: string) 
 test('green candidate does not clear an equivalent finding with a different key and line', () => {
   const f = fixture();
   setFindings(f.after, [finding({ key: 'candidate-key', line: 29, ref: ref('6') })]);
-  const d = expect(f, 'blocked', 'equivalent-finding');
+  const d = assertRemediationDecision(f, 'blocked', 'equivalent-finding');
   assert.equal(d.refs.related, ref('6'));
 });
 
 test('complete clean candidate provides only scanner evidence bound to the exact case', () => {
   const f = fixture();
-  const d = expect(f, 'verified', 'finding-disappeared');
+  const d = assertRemediationDecision(f, 'verified', 'finding-disappeared');
   assert.deepEqual(d.revisions, { base, candidate: head });
   assert.deepEqual(d.refs, { baseline: ref('2'), candidate: ref('3'), finding: ref('1'), current: ref('4'), diff: ref('5') });
   assert.equal('publish' in d, false);
@@ -74,7 +74,7 @@ test('complete clean candidate provides only scanner evidence bound to the exact
 test('same finding key remains blocking after a move; changed provenance is not a fix', () => {
   const f = fixture();
   setFindings(f.after, [finding({ line: 50, context: digest('f') })]);
-  expect(f, 'blocked', 'finding-still-present');
+  assertRemediationDecision(f, 'blocked', 'finding-still-present');
 });
 
 test('renamed and moved source remains equivalent', () => {
@@ -82,9 +82,10 @@ test('renamed and moved source remains equivalent', () => {
   const renamed = 'src/count-v2.ts';
   f.scope.files = [{ before: path, after: renamed }];
   f.evidence.reviewedDiff.changes = f.scope.files;
-  f.after.covered = [renamed, 'src/moved.ts'];
+  f.before.covered.push('src/moved.ts');
+  f.after.covered = [renamed, other, 'src/moved.ts'];
   setFindings(f.after, [finding({ key: 'new', path: 'src/moved.ts', component: 'project:src/moved.ts' })]);
-  expect(f, 'blocked', 'equivalent-finding');
+  assertRemediationDecision(f, 'blocked', 'equivalent-finding');
 });
 
 test('unrelated existing same-rule finding is not attributed to the target', () => {
@@ -92,7 +93,7 @@ test('unrelated existing same-rule finding is not attributed to the target', () 
   const unrelated = finding({ key: 'old-unrelated', path: other, component: 'project:src/unrelated.ts', context: digest('f') });
   setFindings(f.before, [finding(), unrelated]);
   setFindings(f.after, [{ ...unrelated, key: 'renumbered', line: 21 }]);
-  expect(f, 'verified', 'finding-disappeared');
+  assertRemediationDecision(f, 'verified', 'finding-disappeared');
 });
 
 test('an existing key cannot disambiguate two findings with shared context in the same file', () => {
@@ -100,9 +101,9 @@ test('an existing key cannot disambiguate two findings with shared context in th
   const existing = finding({ key: 'existing', line: 90, ref: ref('6') });
   setFindings(f.before, [finding(), existing]);
   setFindings(f.after, [{ ...existing, line: 92 }]);
-  expect(f, 'hold', 'ambiguous-finding-identity');
+  assertRemediationDecision(f, 'hold', 'ambiguous-finding-identity');
   setFindings(f.after, [existing, { ...existing, key: 'extra' }]);
-  expect(f, 'hold', 'ambiguous-finding-identity');
+  assertRemediationDecision(f, 'hold', 'ambiguous-finding-identity');
 });
 
 test('new relevant findings block, including a different rule in an edited file', () => {
@@ -110,36 +111,36 @@ test('new relevant findings block, including a different rule in an edited file'
     finding({ key: 'new-different-rule', rule: 'typescript:S9999', context: digest('f') })]) {
     const f = fixture();
     setFindings(f.after, [candidate]);
-    expect(f, 'blocked', 'new-relevant-finding');
+    assertRemediationDecision(f, 'blocked', 'new-relevant-finding');
   }
 });
 
 test('unknown or ambiguous identity cannot prove disappearance', () => {
   const f = fixture();
   setFindings(f.after, [finding({ key: 'new', context: null })]);
-  expect(f, 'hold', 'ambiguous-finding-identity');
+  assertRemediationDecision(f, 'hold', 'ambiguous-finding-identity');
   const g = fixture();
   setFindings(g.before, [finding(), finding({ key: 'existing', line: 8 })]);
   setFindings(g.after, [finding({ key: 'new', line: 9 })]);
-  expect(g, 'hold', 'ambiguous-finding-identity');
+  assertRemediationDecision(g, 'hold', 'ambiguous-finding-identity');
 });
 
 test('missing, accepted, false-positive and independently resolved targets are never credited', () => {
   const missing = fixture();
   setFindings(missing.before, []);
-  expect(missing, 'skip', 'baseline-finding-missing');
+  assertRemediationDecision(missing, 'skip', 'baseline-finding-missing');
   for (const [status, reason] of [['accepted', 'finding-accepted'], ['false-positive', 'finding-false-positive'],
     ['resolved', 'finding-externally-resolved']] as const) {
     const f = fixture();
     f.evidence.current.finding!.status = status;
-    expect(f, 'skip', reason);
+    assertRemediationDecision(f, 'skip', reason);
     const g = fixture();
     setFindings(g.before, [finding({ status })]);
-    expect(g, 'skip', reason);
+    assertRemediationDecision(g, 'skip', reason);
   }
   const changed = fixture();
   changed.evidence.current.finding!.version = digest('f');
-  expect(changed, 'skip', 'finding-changed');
+  assertRemediationDecision(changed, 'skip', 'finding-changed');
 });
 
 test('observed project, source, branches, revisions and task/analysis/gate identities cannot move', () => {
@@ -160,48 +161,48 @@ test('observed project, source, branches, revisions and task/analysis/gate ident
   for (const [reason, alter] of variations) {
     const f = fixture();
     alter(f);
-    expect(f, 'hold', reason);
+    assertRemediationDecision(f, 'hold', reason);
   }
 });
 
 test('pending, provider outage, malformed and failed scans remain distinct', () => {
   const pending = fixture();
   pending.evidence.task.status = 'pending';
-  expect(pending, 'waiting', 'scan-pending');
+  assertRemediationDecision(pending, 'waiting', 'scan-pending');
   const unavailable = fixture();
   unavailable.evidence.task.status = 'unavailable';
-  expect(unavailable, 'retry', 'scanner-unavailable');
+  assertRemediationDecision(unavailable, 'retry', 'scanner-unavailable');
   const failed = fixture();
   failed.evidence.task.status = 'failed';
-  expect(failed, 'blocked', 'scan-failed');
+  assertRemediationDecision(failed, 'blocked', 'scan-failed');
   const malformed = fixture();
   (malformed.evidence.task as { status: unknown }).status = { fixed: true };
-  expect(malformed, 'hold', 'invalid-task');
+  assertRemediationDecision(malformed, 'hold', 'invalid-task');
   assert.equal(decideSonarRemediation(failed.scope, null).reason, 'invalid-evidence');
 });
 
 test('red or unknown gate, rule/profile changes, diff-only scans and missing source coverage refuse', () => {
   const bad = fixture();
   bad.evidence.gate.status = 'failed';
-  expect(bad, 'blocked', 'original-gate-failed');
+  assertRemediationDecision(bad, 'blocked', 'original-gate-failed');
   const unknown = fixture();
   unknown.evidence.gate.status = 'unknown';
-  expect(unknown, 'hold', 'gate-incomplete');
+  assertRemediationDecision(unknown, 'hold', 'gate-incomplete');
   const gate = fixture();
   gate.evidence.gate.policy = digest('9');
-  expect(gate, 'blocked', 'policy-changed');
+  assertRemediationDecision(gate, 'blocked', 'policy-changed');
   const profile = fixture();
   profile.after.policy.profile = digest('9');
-  expect(profile, 'blocked', 'policy-changed');
+  assertRemediationDecision(profile, 'blocked', 'policy-changed');
   const disabled = fixture();
   disabled.after.ruleActive = false;
-  expect(disabled, 'blocked', 'rule-disabled');
+  assertRemediationDecision(disabled, 'blocked', 'rule-disabled');
   const pr = fixture();
   pr.after.snapshot = 'pr-diff';
-  expect(pr, 'hold', 'coverage-incomplete');
+  assertRemediationDecision(pr, 'hold', 'coverage-incomplete');
   const file = fixture();
   file.after.covered = [other];
-  expect(file, 'hold', 'coverage-incomplete');
+  assertRemediationDecision(file, 'hold', 'coverage-incomplete');
 });
 
 test('missing, repeated, reordered, duplicate-key and stale pages all refuse', () => {
@@ -211,7 +212,7 @@ test('missing, repeated, reordered, duplicate-key and stale pages all refuse', (
     const next = { ...p, index: 2, findings: [finding({ key: 'next' })] };
     f.after.pages = bad === 'missing' ? [p] : bad === 'repeated' ? [p, p] : bad === 'reordered' ? [next, p]
       : bad === 'duplicate-key' ? [p, { ...next, findings: p.findings }] : [p, { ...next, analysisId: f.before.id }];
-    expect(f, 'hold', 'candidate-pages-incomplete');
+    assertRemediationDecision(f, 'hold', 'candidate-pages-incomplete');
   }
 });
 
@@ -220,14 +221,14 @@ test('explicit policy shortcuts block, unreviewed facts stay on hold', () => {
   for (const field of fields) {
     const f = fixture();
     f.evidence.reviewedDiff[field] = 'present';
-    expect(f, 'blocked', 'disallowed-change');
+    assertRemediationDecision(f, 'blocked', 'disallowed-change');
     const unknown = fixture();
     unknown.evidence.reviewedDiff[field] = 'unknown';
-    expect(unknown, 'hold', 'diff-incomplete');
+    assertRemediationDecision(unknown, 'hold', 'diff-incomplete');
   }
   const f = fixture();
   f.evidence.reviewedDiff.changes = [{ before: other, after: other }];
-  expect(f, 'blocked', 'diff-outside-scope');
+  assertRemediationDecision(f, 'blocked', 'diff-outside-scope');
 });
 
 test('does not echo observed prose, paths, credentials, or invalid diagnostic references', () => {
@@ -236,7 +237,7 @@ test('does not echo observed prose, paths, credentials, or invalid diagnostic re
   Object.assign(f.evidence, { fixed: true, commands: secret });
   Object.assign(f.evidence.gate, { message: secret });
   Object.assign(f.before, { providerOutput: secret });
-  expect(f, 'verified', 'finding-disappeared');
+  assertRemediationDecision(f, 'verified', 'finding-disappeared');
   f.after.ref = secret;
   const d = run(f);
   assert.equal(d.reason, 'invalid-candidate');
@@ -247,7 +248,7 @@ test('does not echo observed prose, paths, credentials, or invalid diagnostic re
 test('a successful candidate cannot resolve the finding by changing its status', () => {
   const f = fixture();
   setFindings(f.after, [finding({ status: 'accepted' })]);
-  expect(f, 'blocked', 'finding-status-changed');
+  assertRemediationDecision(f, 'blocked', 'finding-status-changed');
 });
 
 
@@ -259,18 +260,18 @@ test('reads a complete multi-page inventory bound to its analysis', () => {
     { analysisId: f.before.id, index: 2, pageSize: 1, total: 2, findings: [unrelated] },
   ];
   setFindings(f.after, [unrelated]);
-  expect(f, 'verified', 'finding-disappeared');
+  assertRemediationDecision(f, 'verified', 'finding-disappeared');
   f.before.pages[1]!.total = 3;
-  expect(f, 'hold', 'baseline-pages-incomplete');
+  assertRemediationDecision(f, 'hold', 'baseline-pages-incomplete');
 });
 
 test('open-only coverage and incompatible normalization cannot certify absence', () => {
   const f = fixture();
   f.after.findingsScope = 'open-only';
-  expect(f, 'hold', 'coverage-incomplete');
+  assertRemediationDecision(f, 'hold', 'coverage-incomplete');
   const g = fixture();
   g.after.contextScheme = 'different-normalization';
-  expect(g, 'hold', 'context-scheme-mismatch');
+  assertRemediationDecision(g, 'hold', 'context-scheme-mismatch');
 });
 
 test('same-context observation in a different file is held if it might be another occurrence', () => {
@@ -278,7 +279,7 @@ test('same-context observation in a different file is held if it might be anothe
   const duplicateContext = finding({ key: 'other-occurrence', path: other, component: 'project:src/unrelated.ts' });
   setFindings(f.before, [finding(), duplicateContext]);
   setFindings(f.after, [duplicateContext]);
-  expect(f, 'hold', 'ambiguous-finding-identity');
+  assertRemediationDecision(f, 'hold', 'ambiguous-finding-identity');
 });
 
 test('candidate cannot silently reuse another finding to hide increased multiplicity', () => {
@@ -286,16 +287,16 @@ test('candidate cannot silently reuse another finding to hide increased multipli
   const one = finding({ key: 'existed', context: digest('f'), ref: ref('7') });
   setFindings(f.before, [finding(), one]);
   setFindings(f.after, [{ ...one, key: 'new-1' }, { ...one, key: 'new-2', line: 5, ref: ref('8') }]);
-  assert.equal(expect(f, 'blocked', 'new-relevant-finding').refs.related, ref('8'));
+  assert.equal(assertRemediationDecision(f, 'blocked', 'new-relevant-finding').refs.related, ref('8'));
 });
 
 test('operator-pinned path, rule and diff identities cannot be supplied by the evidence packet', () => {
   const f = fixture();
   f.scope.rule = 'typescript:S2222';
-  expect(f, 'blocked', 'finding-outside-scope');
+  assertRemediationDecision(f, 'blocked', 'finding-outside-scope');
   const d = fixture();
   d.evidence.reviewedDiff.candidate = sha('e');
-  expect(d, 'hold', 'diff-binding-mismatch');
+  assertRemediationDecision(d, 'hold', 'diff-binding-mismatch');
   const g = fixture();
   g.scope.candidate.sha = g.scope.baseline.sha;
   assert.deepEqual(run(g), { outcome: 'hold', reason: 'invalid-scope', refs: {} });
@@ -308,4 +309,21 @@ test('reported confidence or an empty candidate page cannot override missing gat
   assert.equal(decideSonarRemediation(f.scope, modelClaim).reason, 'invalid-gate');
   f.evidence.reviewedDiff.suppression = 'unknown';
   assert.equal(decideSonarRemediation(f.scope, { ...f.evidence, fixed: true }).reason, 'diff-incomplete');
+});
+
+test('unchanged scan policy cannot conceal an unrelated drop in actual coverage', () => {
+  const f = fixture();
+  f.after.covered = [path];
+  assertRemediationDecision(f, 'hold', 'coverage-incomplete');
+});
+
+test('a reviewed rename preserves comparable coverage without allowing the old path twice', () => {
+  const f = fixture();
+  const renamed = 'src/count-v2.ts';
+  f.scope.files = [{ before: path, after: renamed }];
+  f.evidence.reviewedDiff.changes = f.scope.files;
+  f.after.covered = [renamed, other];
+  assertRemediationDecision(f, 'verified', 'finding-disappeared');
+  f.after.covered.push(path);
+  assertRemediationDecision(f, 'hold', 'coverage-incomplete');
 });
