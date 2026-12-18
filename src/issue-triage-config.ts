@@ -1,0 +1,93 @@
+import { createHash } from 'node:crypto';
+import type { Config } from './types.ts';
+import type { IssueTriagePacket } from './issue-triage.ts';
+import { withoutCredentials } from './triage-model.ts';
+
+export type TriageConfig = {
+  repositoryId: string;
+  app: { id: string; installationId: string; botId: string; botLogin: string };
+  startAt: string;
+  commit: string;
+  evidence: { path: string; startLine: number; endLine: number }[];
+  policy: IssueTriagePacket['policy'] & { holdLabels: string[] };
+  worker: { origin: string; route: string };
+  effects: { labels: boolean; reply: boolean };
+};
+
+export const groups = ['type', 'area', 'priority', 'platform'] as const;
+export const sha = /^[a-f0-9]{40}$/;
+export const hashTriage = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const record = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
+export const id = (v: unknown): string | undefined => {
+  const s = typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : v;
+  return typeof s === 'string' && /^[1-9]\d{0,15}$/.test(s) && Number.isSafeInteger(Number(s)) ? s : undefined;
+};
+export const utc = (v: unknown): string | undefined => {
+  if (typeof v !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(v)) return;
+  const t = Date.parse(v);
+  if (!Number.isFinite(t)) return;
+  const normalized = new Date(t).toISOString();
+  if (normalized === (v.length === 20 ? v.replace('Z', '.000Z') : v)) return normalized;
+};
+const opaque = (v: unknown): v is string => typeof v === 'string' && /^[\w][\w.:-]{0,127}$/.test(v) && withoutCredentials(v);
+const label = (v: unknown): v is string => typeof v === 'string' && v.length >= 1 && v.length <= 50 && v.trim() === v &&
+  !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(v) && withoutCredentials(v);
+const pathsafe = (v: unknown): v is string => typeof v === 'string' && v.length <= 240 && /^[\p{L}\p{N}._/ -]+$/u.test(v) &&
+  v.split('/').every(part => part.trim() && !['.', '..', '.git'].includes(part.toLowerCase())) && withoutCredentials(v);
+const only = (obj: Record<string, unknown>, names: readonly string[]) => Object.keys(obj).every(name => names.includes(name));
+
+export function validateTriageConfig(config: Config): TriageConfig {
+  const bad = (): never => { throw new Error('Invalid issue triage configuration; check the authorized target, App, evidence, worker and exact policy'); };
+  const value = record(config.triage);
+  const repo = config.repos?.[0];
+  if (!value || !repo || config.repos.length !== 1 || config.pilot !== undefined || config.publish === true ||
+      !/^[a-z\d](?:[a-z\d-]{0,38})\/[a-z\d_.-]{1,100}$/i.test(repo.slug) || ['.', '..'].includes(repo.slug.split('/')[1]!) ||
+      !withoutCredentials(repo.slug) || (repo.enabled !== undefined && (repo.enabled.length !== 1 || repo.enabled[0] !== 'issue')) ||
+      !only(value, ['repositoryId', 'app', 'startAt', 'commit', 'evidence', 'policy', 'worker', 'effects'])) return bad();
+  const app = record(value.app), policy = record(value.policy), worker = record(value.worker);
+  const effects = value.effects === undefined ? { labels: false, reply: false } : record(value.effects);
+  const repositoryId = id(value.repositoryId), startAt = utc(value.startAt);
+  if (!repositoryId || !startAt || Date.parse(startAt) > Date.now() || typeof value.commit !== 'string' || !sha.test(value.commit) ||
+      !app || !only(app, ['id', 'installationId', 'botId', 'botLogin']) || !id(app.id) || !id(app.installationId) || !id(app.botId) ||
+      typeof app.botLogin !== 'string' || !/^[a-z\d][a-z\d-]{0,79}\[bot\]$/.test(app.botLogin) ||
+      !effects || !only(effects, ['labels', 'reply']) || typeof effects.labels !== 'boolean' || typeof effects.reply !== 'boolean' ||
+      !policy || !only(policy, ['version', 'labels', 'holdLabels', 'allowReply']) || !opaque(policy.version) ||
+      typeof policy.allowReply !== 'boolean' || (effects.reply && !policy.allowReply) ||
+      !worker || !only(worker, ['origin', 'route']) || !opaque(worker.route) || typeof worker.origin !== 'string' || !withoutCredentials(worker.origin)) return bad();
+  let url: URL;
+  try { url = new URL(worker.origin); } catch { return bad(); }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/' || url.origin.length > 300) return bad();
+  const rawLabels = record(policy.labels);
+  if (!rawLabels || !only(rawLabels, groups) || !Array.isArray(policy.holdLabels) || policy.holdLabels.length > 20 || !policy.holdLabels.every(label)) return bad();
+  const labels: TriageConfig['policy']['labels'] = { type: [], area: [], priority: [], platform: [] };
+  const names = new Set<string>();
+  for (const group of groups) {
+    const values = rawLabels[group];
+    if (!Array.isArray(values) || values.length > 20 || !values.every(label)) return bad();
+    for (const name of values) {
+      if (names.has(name.toLowerCase())) return bad();
+      names.add(name.toLowerCase());
+      labels[group].push(name);
+    }
+  }
+  if (policy.holdLabels.some(name => names.has(name.toLowerCase())) ||
+      new Set(policy.holdLabels.map(name => name.toLowerCase())).size !== policy.holdLabels.length ||
+      ((effects.labels || effects.reply) && !policy.holdLabels.length) || (effects.labels && !names.size)) return bad();
+  if (!Array.isArray(value.evidence) || !value.evidence.length || value.evidence.length > 12) return bad();
+  const evidence: TriageConfig['evidence'] = [];
+  for (const raw of value.evidence) {
+    const e = record(raw);
+    if (!e || !only(e, ['path', 'startLine', 'endLine']) || !pathsafe(e.path) || typeof e.startLine !== 'number' ||
+        !Number.isSafeInteger(e.startLine) || e.startLine < 1 || e.startLine > 10_000_000 || typeof e.endLine !== 'number' ||
+        !Number.isSafeInteger(e.endLine) || e.endLine < e.startLine || e.endLine - e.startLine > 40) return bad();
+    evidence.push({ path: e.path, startLine: e.startLine, endLine: e.endLine });
+  }
+  return { repositoryId, app: { id: id(app.id)!, installationId: id(app.installationId)!, botId: id(app.botId)!, botLogin: app.botLogin },
+    startAt, commit: value.commit, evidence, policy: { version: policy.version, labels, holdLabels: [...policy.holdLabels], allowReply: policy.allowReply },
+    worker: { origin: url.origin, route: worker.route }, effects: { labels: effects.labels, reply: effects.reply } };
+}
+
+export function triageScope(config: Config, triage: TriageConfig): string {
+  return hashTriage(['issue-triage-v1', config.repos[0]!.slug.toLowerCase(), triage]);
+}

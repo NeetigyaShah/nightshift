@@ -4,6 +4,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { localTriage } from './local-triage.ts';
 import { run } from './crew.ts';
+import { hashTriage, validateTriageConfig } from './issue-triage-config.ts';
+import { TriageFault } from './issue-triage-http.ts';
+import { triageReport, type TriagePorts } from './issue-triage-runtime.ts';
 import { Store, redact } from './store.ts';
 import type { Command, Config, Kind } from './types.ts';
 
@@ -25,9 +28,11 @@ async function canonical(path: string): Promise<string> {
     return resolve(await canonical(parent), relative(parent, path));
   }
 }
+const triageConfigProof = new WeakMap<Config, { path: string; digest: string }>();
 export async function loadConfig(file: string): Promise<Config> {
   const configPath = await realpath(resolve(file));
-  const raw: unknown = JSON.parse(await readFile(configPath, 'utf8'));
+  const contents = await readFile(configPath, 'utf8');
+  const raw: unknown = JSON.parse(contents);
   if (!object(raw) || typeof raw.stateDir !== 'string' || !isAbsolute(raw.stateDir) || !Array.isArray(raw.repos) || !raw.repos.length) throw new Error('Config requires absolute stateDir and authorized repositories');
   if (raw.publish !== undefined && typeof raw.publish !== 'boolean') throw new Error('publish must be explicitly boolean');
   for (const key of ['intervalMs', 'concurrency'] as const) if (raw[key] !== undefined && (!Number.isSafeInteger(raw[key]) || Number(raw[key]) <= 0 || (key === 'concurrency' && Number(raw[key]) > 64))) throw new Error(`Invalid ${key}`);
@@ -71,9 +76,15 @@ export async function loadConfig(file: string): Promise<Config> {
       throw new Error('Pilot requires an allowlisted repo and positive issue number; publishing must be disabled');
     }
   }
-  return { ...raw, stateDir, publish: raw.publish === true } as Config;
+  const config = { ...raw, stateDir, publish: raw.publish === true } as Config;
+  if (raw.triage !== undefined) {
+    config.triage = validateTriageConfig(config);
+    triageConfigProof.set(config, { path: configPath, digest: hashTriage(contents) });
+  }
+  return config;
 }
-export async function main(args = process.argv.slice(2)): Promise<void> {
+export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; print?: (line: string) => void } = {}): Promise<void> {
+  const print = options.print ?? console.log;
   const [action, ...flags] = args;
   if (action === 'local-triage') {
     const { values } = parseArgs({ args: flags, options: {
@@ -85,8 +96,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     if (within(checkout, stateDir)) throw new Error('Local triage state must be outside the NightCrew checkout');
     const { note, ...status } = await localTriage({ snapshot: resolve(values.snapshot), stateDir, checkout,
       docs: values.doc ?? [], pause: values['pause-after-detective'] === true });
-    console.log(redact({ time: new Date().toISOString(), event: 'local-triage.result', ...status }));
-    if (note) console.log(JSON.parse(redact(note)));
+    print(redact({ time: new Date().toISOString(), event: 'local-triage.result', ...status }));
+    if (note) print(JSON.parse(redact(note)));
     return;
   }
   if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | local-triage --snapshot PATH --state-dir DIRECTORY');
@@ -99,12 +110,26 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   }
   if (!file) throw new Error('--config is required');
   const config = await loadConfig(file);
-  if (action === 'run') await run(config, { once });
-  else {
-    const store = new Store(config.stateDir);
-    try { console.log(redact({ time: new Date().toISOString(), event: 'morning.report', entries: store.report() })); }
-    finally { store.close(); }
+  if (action === 'run') {
+    const proof = triageConfigProof.get(config);
+    const assertPolicy = proof ? async () => {
+      try {
+        const path = await realpath(resolve(file));
+        if (path === proof.path && hashTriage(await readFile(path, 'utf8')) === proof.digest) return;
+      } catch { /* An unreadable or replaced config revokes dispatch. */ }
+      throw new TriageFault('operator-config-changed');
+    } : undefined;
+    await run(config, { once, triagePorts: { ...options.triagePorts, assertPolicy } });
+    return;
   }
+  const time = new Date().toISOString();
+  if (config.triage) {
+    print(redact({ time, event: 'morning.report', ...triageReport(config, options.triagePorts?.fixtureState) }));
+    return;
+  }
+  const store = new Store(config.stateDir);
+  try { print(redact({ time, event: 'morning.report', entries: store.report() })); }
+  finally { store.close(); }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch(error => { console.error(redact({ time: new Date().toISOString(), event: 'fatal', message: error instanceof Error ? error.message : String(error) })); process.exitCode = 1; });

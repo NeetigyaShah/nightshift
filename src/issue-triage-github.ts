@@ -1,0 +1,132 @@
+import { createPrivateKey, sign } from 'node:crypto';
+import { hashTriage, id, record, utc, type TriageConfig } from './issue-triage-config.ts';
+import { requestJson, TriageFault } from './issue-triage-http.ts';
+
+const origin = 'https://api.github.com';
+export const pageLimit = 12;
+const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const denied = () => new TriageFault('app-identity-or-scope');
+type Token = { value: string; expires: number };
+
+export function createIssueGitHub(slug: string, settings: TriageConfig, pem: string | undefined, fetcher: typeof fetch = fetch) {
+  const key = (() => {
+    try {
+      if (!pem || pem.length > 16_384) throw denied();
+      const result = createPrivateKey(pem);
+      if (result.asymmetricKeyType !== 'rsa' || (result.asymmetricKeyDetails?.modulusLength ?? 0) < 2048) throw denied();
+      return result;
+    } catch { throw new TriageFault('app-key-unavailable'); }
+  })();
+  const { app, repositoryId } = settings;
+  const prefix = `/repos/${slug}`;
+  let readToken: Promise<Token> | undefined;
+  let writeToken: Promise<Token> | undefined;
+  function jwt() {
+    const t = Math.floor(Date.now() / 1000);
+    const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iat: t - 60, exp: t + 480, iss: app.id })}`;
+    return `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), key).toString('base64url')}`;
+  }
+  const api = (path: string, auth: string, input?: unknown, max?: number) => requestJson(fetcher, origin, path, auth,
+    { github: true, ...(input !== undefined ? { method: 'POST' as const, input } : {}), max });
+  const permissions = (raw: unknown, desired: Record<string, string>) => {
+    const p = record(raw);
+    return !!p && Object.entries(p).every(([name, access]) => name === 'metadata' ? access === 'read' : desired[name] === access) &&
+      Object.entries(desired).every(([name, access]) => p[name] === access);
+  };
+  const isRepo = (raw: unknown) => {
+    const repo = record(raw);
+    return !!repo && id(repo.id) === repositoryId && repo.full_name === slug && repo.archived === false && repo.disabled === false && repo.has_issues === true;
+  };
+  async function mint(write: boolean): Promise<Token> {
+    if (write && !settings.effects.labels && !settings.effects.reply) throw denied();
+    const auth = jwt();
+    const installation = record(await api(`/app/installations/${app.installationId}`, auth));
+    const p = record(installation?.permissions);
+    if (!installation || id(installation.id) !== app.installationId || id(installation.app_id) !== app.id ||
+        installation.suspended_at !== null || !p || Object.entries(p).some(([name, access]) =>
+          !['metadata', 'issues', 'contents'].includes(name) || (access !== 'read' && !(name === 'issues' && access === 'write'))) ||
+        p.contents !== 'read' || (p.issues !== 'write' && (write || p.issues !== 'read'))) throw denied();
+    const permission: Record<string, string> = write ? { issues: 'write' } : { issues: 'read', contents: 'read' };
+    const result = record(await api(`/app/installations/${app.installationId}/access_tokens`, auth, { repository_ids: [Number(repositoryId)], permissions: permission }));
+    const expires = Date.parse(utc(result?.expires_at) ?? '');
+    if (!result || typeof result.token !== 'string' || !/^[A-Za-z0-9_.-]{1,8192}$/.test(result.token) || !Number.isFinite(expires) ||
+        expires <= Date.now() + 60_000 || !permissions(result.permissions, permission)) throw denied();
+    const list = record(await api('/installation/repositories?per_page=2', result.token));
+    const accessible = Array.isArray(list?.repositories) && list.repositories.length === 1 ? record(list.repositories[0]) : undefined;
+    if (list?.total_count !== 1 || !accessible || id(accessible.id) !== repositoryId || accessible.full_name !== slug) throw denied();
+    return { value: result.token, expires };
+  }
+  async function access(write: boolean): Promise<string> {
+    const saved = write ? writeToken : readToken;
+    if (saved && (await saved).expires > Date.now() + 60_000) return (await saved).value;
+    const pending = mint(write);
+    if (write) writeToken = pending; else readToken = pending;
+    try { return (await pending).value; }
+    catch (error) {
+      if (write && writeToken === pending) writeToken = undefined;
+      if (!write && readToken === pending) readToken = undefined;
+      throw error;
+    }
+  }
+  async function read(path: string, max?: number) { return api(path, await access(false), undefined, max); }
+  async function readPages(path: string, perPage: number): Promise<unknown[]> {
+    const rows: unknown[] = [];
+    for (let page = 1; page <= pageLimit; page++) {
+      const data = await read(`${path}${path.includes('?') ? '&' : '?'}per_page=${perPage}&page=${page}`, 4 * 1024 * 1024);
+      if (!Array.isArray(data) || data.length > perPage) throw new TriageFault('unexpected-github-page');
+      rows.push(...data);
+      if (data.length < perPage) return rows;
+    }
+    throw new TriageFault('github-page-cap');
+  }
+  const issuePath = (issue: number) => {
+    if (!id(issue)) throw denied();
+    return `${prefix}/issues/${issue}`;
+  };
+  const gitPath = (kind: 'commits' | 'trees' | 'blobs', sha: string) => {
+    if (!/^[a-f0-9]{40}$/.test(sha)) throw denied();
+    return `${prefix}/git/${kind}/${sha}`;
+  };
+  return {
+    async preflight(): Promise<void> {
+      const identity = record(await api('/app', jwt()));
+      if (!identity || id(identity.id) !== app.id || `${identity.slug}[bot]` !== app.botLogin || !isRepo(await read(prefix))) throw denied();
+      const bot = record(await read(`/users/${encodeURIComponent(app.botLogin)}`));
+      if (!bot || id(bot.id) !== app.botId || bot.login !== app.botLogin || bot.type !== 'Bot') throw denied();
+      if (settings.effects.labels || settings.effects.reply) await access(true);
+    },
+    async issues(since: string): Promise<unknown[]> {
+      const path = `${prefix}/issues?state=all&sort=updated&direction=asc&since=${encodeURIComponent(since)}`;
+      const first = await readPages(path, 30);
+      if (first.length < 30) return first;
+      // GitHub's offset pages are not a snapshot. Do not move the cursor on a visibly shifting sweep.
+      const snapshot = (rows: unknown[]) => rows.map(raw => {
+        const row = record(raw);
+        return [row?.id, row?.number, row?.updated_at, row?.title, row?.body, row?.state, row?.locked];
+      });
+      const entries = snapshot(first);
+      if (new Set(entries.map(row => row[0])).size !== first.length ||
+          hashTriage(entries) !== hashTriage(snapshot(await readPages(path, 30)))) throw new TriageFault('github-pagination-unstable', 15_000);
+      return first;
+    },
+    issue: (number: number) => read(issuePath(number)),
+    labels: () => readPages(`${prefix}/labels`, 50),
+    comments: (number: number) => readPages(`${issuePath(number)}/comments`, 30),
+    git: (kind: 'commits' | 'trees' | 'blobs', sha: string) => read(gitPath(kind, sha)),
+    async addLabel(number: number, name: string, beforeDispatch: () => Promise<() => void>): Promise<void> {
+      if (!settings.effects.labels || !Object.values(settings.policy.labels).flat().includes(name)) throw denied();
+      const auth = await access(true);
+      const assertOwned = await beforeDispatch();
+      assertOwned();
+      await api(`${issuePath(number)}/labels`, auth, { labels: [name] });
+    },
+    async postReply(number: number, reply: string, marker: string, beforeDispatch: () => Promise<() => void>): Promise<void> {
+      if (!settings.effects.reply || !settings.policy.allowReply || reply.length > 360 || /[\r\n<>]/.test(reply) || !/^<!-- nightcrew-triage-v1:[a-f0-9]{64} -->$/.test(marker)) throw denied();
+      const auth = await access(true);
+      const assertOwned = await beforeDispatch();
+      assertOwned();
+      await api(`${issuePath(number)}/comments`, auth, { body: `${reply}\n\n${marker}` });
+    },
+  };
+}
+export type IssueGitHub = ReturnType<typeof createIssueGitHub>;

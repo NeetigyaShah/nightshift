@@ -8,6 +8,8 @@ Use the [official event FAQ](https://www.wemakedevs.org/hackathons/nightshift/) 
 - Verify a passing unchanged SonarQube main gate on real code. For repairs additionally require the protected worker, Vortex, independent tests, Git scope and exact-candidate Sonar analysis. Label-only runs have no repair candidate. No secrets in prompts, worktrees, logs, artifacts or commits.
 - Check host uptime, disk, provider budget, GitHub permissions, authorized workloads, clock and redaction. A fork does not automatically carry upstream issues. Use legitimate permitted reports and document their origin. Never send the bot upstream to manufacture activity.
 
+For #1, review the read-only warmup and one scoped live label/reply against the authorized GitHub timeline, including the accepted revision, bot identity, and attempted vs confirmed receipt. Capture redacted supervisor readiness and review of actual isolation on the deployed host; a passing fixture or protocol handshake alone is not that proof. No live target, App access, worker, or new Sonar main analysis has been verified by the integration work. These are open release gates, not inferred failures or passes.
+
 ## Two distinct observations
 
 1. **Recovery drill:** stop the process during a real job and start a new process against the same durable state. Record proof that completed work was reused and remote effects were reconciled once. Include instructions for judges to repeat it.

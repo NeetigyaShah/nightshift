@@ -12,9 +12,7 @@
     "nightcrew": "node src/cli.ts"
   },
   "dependencies": {
-    "@future-agi/omega-core": "1.4.2",
-    "@future-agi/omega-memory": "1.4.2",
-    "@future-agi/omega-sdk": "1.4.2"
+    "@future-agi/omega-core": "1.4.2"
   },
   "devDependencies": {
     "@types/node": "^22.18.0",

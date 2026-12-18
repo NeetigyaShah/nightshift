@@ -2,9 +2,13 @@
 
 NightCrew is an open-source project for the [WeMakeDevs Night Shift hackathon](https://www.wemakedevs.org/hackathons/nightshift). It turns routine maintenance signals into evidence-backed triage and reviewable fixes for repositories the operator owns or is explicitly authorized to use.
 
-## Workflow and current policy
+## Issue triage and labeling (#1)
 
-All nine supported intake types share one graph: `issue`, `sonar`, `dependency`, `flaky`, `incident`, `docs`, `pull-request`, `alert`, and `config`. Independent assessment classifies, deduplicates, and reproduces observations before any permitted repair. Confirmed duplicates and already-fixed reports need validated same-repository references, not another patch. Intentional behavior, uncertainty, and insufficient evidence stay report-only.
+The standalone `triage` mode reads only issues for one explicitly authorized repository. It runs separate Detective and Investigator stages and reports corroborated decisions, abstentions, and publication receipts. Write access is off by default. This mode cannot repair code, close issues, or create branches or PRs. See the [triage operator contract](docs/triage.md#operator-setup-and-first-run) for the config example, App and worker requirements, and first-run commands. The local integration fixtures do not qualify a live release.
+
+## Legacy workflow and current policy
+
+Outside `triage` mode, nine supported intake types share one graph: `issue`, `sonar`, `dependency`, `flaky`, `incident`, `docs`, `pull-request`, `alert`, and `config`. Independent assessment classifies, deduplicates, and reproduces observations before any permitted repair. Confirmed duplicates and already-fixed reports need validated same-repository references, not another patch. Intentional behavior, uncertainty, and insufficient evidence stay report-only.
 
 [Tirion](https://www.tirioncode.com/docs/) is the primary build tool and authors repairs in isolated worktrees; [Omega](https://github.com/future-agi/omega) runs the graph and concurrent independent cases. Persisted case/check receipts and reports provide the runtime trail and support restart reconciliation. See the [architecture design](.agents/skills/nightcrew/references/framework-integration.md) for lanes, fencing, recovery, and publication rules, and the [event rules](https://www.wemakedevs.org/hackathons/nightshift/rules).
 
