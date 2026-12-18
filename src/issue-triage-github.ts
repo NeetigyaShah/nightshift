@@ -21,6 +21,7 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
   const prefix = `/repos/${slug}`;
   let readToken: Promise<Token> | undefined;
   let writeToken: Promise<Token> | undefined;
+  let historyToken: Promise<Token> | undefined;
   function jwt() {
     const t = Math.floor(Date.now() / 1000);
     const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iat: t - 60, exp: t + 480, iss: app.id })}`;
@@ -37,16 +38,19 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
     const repo = record(raw);
     return !!repo && id(repo.id) === repositoryId && repo.full_name === slug && repo.archived === false && repo.disabled === false && repo.has_issues === true;
   };
-  async function mint(write: boolean): Promise<Token> {
+  async function mint(write: boolean, history = false): Promise<Token> {
     if (write && !settings.effects.labels && !settings.effects.reply) throw denied();
     const auth = jwt();
     const installation = record(await api(`/app/installations/${app.installationId}`, auth));
     const p = record(installation?.permissions);
+    const allowed = history ? ['metadata', 'issues', 'contents', 'pull_requests'] : ['metadata', 'issues', 'contents'];
     if (!installation || id(installation.id) !== app.installationId || id(installation.app_id) !== app.id ||
         installation.suspended_at !== null || !p || Object.entries(p).some(([name, access]) =>
-          !['metadata', 'issues', 'contents'].includes(name) || (access !== 'read' && !(name === 'issues' && access === 'write'))) ||
-        p.contents !== 'read' || (p.issues !== 'write' && (write || p.issues !== 'read'))) throw denied();
-    const permission: Record<string, string> = write ? { issues: 'write' } : { issues: 'read', contents: 'read' };
+          !allowed.includes(name) || (access !== 'read' && !(name === 'issues' && access === 'write'))) ||
+        (history ? p.pull_requests !== 'read' : p.contents !== 'read') ||
+        (p.issues !== 'write' && (write || p.issues !== 'read'))) throw denied();
+    const permission: Record<string, string> = history ? { issues: 'read', pull_requests: 'read' }
+      : write ? { issues: 'write' } : { issues: 'read', contents: 'read' };
     const result = record(await api(`/app/installations/${app.installationId}/access_tokens`, auth, { repository_ids: [Number(repositoryId)], permissions: permission }));
     const expires = Date.parse(utc(result?.expires_at) ?? '');
     if (!result || typeof result.token !== 'string' || !/^[A-Za-z0-9_.-]{1,8192}$/.test(result.token) || !Number.isFinite(expires) ||
@@ -69,6 +73,13 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
     }
   }
   async function read(path: string, max?: number) { return api(path, await access(false), undefined, max); }
+  async function historyAccess(): Promise<string> {
+    if (historyToken && (await historyToken).expires > Date.now() + 60_000) return (await historyToken).value;
+    const pending = mint(false, true);
+    historyToken = pending;
+    try { return (await pending).value; }
+    catch (error) { if (historyToken === pending) historyToken = undefined; throw error; }
+  }
   async function readPages(path: string, perPage: number): Promise<unknown[]> {
     const rows: unknown[] = [];
     for (let page = 1; page <= pageLimit; page++) {
@@ -99,6 +110,16 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
       `${prefix}/issues?state=all&sort=updated&direction=asc&since=${encodeURIComponent(since)}&per_page=${perPage}&page=${page}`,
       4 * 1024 * 1024),
     issue: (number: number) => read(issuePath(number)),
+    /** Opt-in history read only. Never used by the default Issue #1 preflight or read token. */
+    async historyPage(list: 'issues' | 'pulls', sort: 'created' | 'updated', page: number, perPage: number) {
+      if ((list !== 'issues' && list !== 'pulls') || (sort !== 'created' && sort !== 'updated') || !id(page) ||
+          !Number.isSafeInteger(perPage) || perPage < 1 || perPage > 8 || !id(repositoryId) || !id(app.id) || !id(app.installationId) ||
+          !/^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(slug) || ['.', '..'].includes(slug.split('/')[1]!)) throw denied();
+      const auth = await historyAccess();
+      if (!isRepo(await api(prefix, auth))) throw denied();
+      const direction = sort === 'created' ? 'asc' : 'desc';
+      return api(`${prefix}/${list}?state=all&sort=${sort}&direction=${direction}&per_page=${perPage}&page=${page}`, auth, undefined, 4 * 1024 * 1024);
+    },
     labels: () => readPages(`${prefix}/labels`, 50),
     comments: (number: number) => readPages(`${issuePath(number)}/comments`, 30),
     git: (kind: 'commits' | 'trees' | 'blobs', sha: string) => read(gitPath(kind, sha)),
