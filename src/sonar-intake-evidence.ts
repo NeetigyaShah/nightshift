@@ -97,16 +97,15 @@ export function advanceSonarInventory(state: IntakeState, event: IntakeEvent, no
   if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - 60_000) return held(state, 'invalid-clock');
   if (event.kind === 'page' && (!same(event.before, state.anchor) || !same(event.after, state.anchor))) return held(state, 'snapshot-changed');
   if (event.kind === 'confirm' && !same(event.current, state.anchor)) return held(state, 'snapshot-changed');
-  if (state.status === 'complete') {
-    // Completed inventories are immutable, but a later contradictory receipt
-    // invalidates them. An identical delivery remains harmless.
-    if (event.kind !== 'page') return state;
-    const replay = readSonarInventoryPage(event.page, state.anchor.analysisId);
-    if (!replay) return held(state, 'invalid-page');
-    const recorded = state.pages[replay.index - 1];
-    return recorded && JSON.stringify(recorded) === JSON.stringify(replay)
-      ? state : held(state, 'conflicting-replay');
+  // A retry delay defers new reads, but cannot make contradictory evidence
+  // already received harmless. Check replay receipts before the clock gate.
+  const page = event.kind === 'page' ? readSonarInventoryPage(event.page, state.anchor.analysisId) : undefined;
+  if (event.kind === 'page' && !page) return held(state, 'invalid-page');
+  const recorded = page && state.pages[page.index - 1];
+  if (recorded) {
+    return JSON.stringify(page) === JSON.stringify(recorded) ? state : held(state, 'conflicting-replay');
   }
+  if (state.status === 'complete') return page ? held(state, 'conflicting-replay') : state;
   if (state.retryAt !== null && now < state.retryAt) return state;
   if (event.kind === 'provider-error') {
     if (event.status !== 429 && (!Number.isInteger(event.status) || event.status < 500 || event.status > 599)) return held(state, 'provider-refused');
@@ -121,12 +120,7 @@ export function advanceSonarInventory(state: IntakeState, event: IntakeEvent, no
     if (state.nextPage !== null) return held(state, 'final-check-too-early');
     return { ...state, status: 'complete', reason: 'complete', retryAt: null, failures: 0 };
   }
-  const page = readSonarInventoryPage(event.page, state.anchor.analysisId);
   if (!page) return held(state, 'invalid-page');
-  // Persist each receipt with its cursor. Replayed delivery is harmless only
-  // if the normalized evidence is identical; otherwise the snapshot is suspect.
-  const recorded = state.pages[page.index - 1];
-  if (recorded) return JSON.stringify(page) === JSON.stringify(recorded) ? state : held(state, 'conflicting-replay');
   if (page.index !== state.nextPage) return held(state, 'page-gap');
   const first = state.pages[0];
   if (first && (first.total !== page.total || first.pageSize !== page.pageSize)) return held(state, 'inventory-shape-changed');
