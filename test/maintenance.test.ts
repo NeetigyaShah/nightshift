@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -57,6 +58,23 @@ test('nested configuration drift yields real path evidence without raw values', 
     assert.ok(found.evidence.some(line => line.includes('/service/setting') && line.includes('value differs')));
     assert.doesNotMatch(JSON.stringify(found), /desired-fixture-value|actual-fixture-value/);
     assert.deepEqual(await discover(f.config, f.repo), result);
+  } finally { await f.cleanup(); }
+});
+
+test('config discovery preserves existing key order and delivery IDs', async () => {
+  const f = await fixture();
+  const digest = (serialized: string) => createHash('sha256').update(serialized).digest('hex').slice(0, 24);
+  try {
+    await writeFile(f.feed, JSON.stringify({
+      desired: { ä: 2, z: [{ ä: 1, z: 2 }] },
+      actual: { z: [{ z: 3, ä: 1 }], ä: 3 },
+    }));
+    const result = await discover(f.config, f.repo);
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.signals.map(found => found.data?.path), ['/z', '/ä']);
+    const fingerprint = digest('[true,true,[{"z":2,"ä":1}],[{"z":3,"ä":1}]]');
+    const revision = digest(`{"fingerprint":"${fingerprint}","operation":"value differs","path":"/z"}`);
+    assert.equal(result.signals[0]?.id, `${f.repo.slug}:config:${digest('"/z"')}:${revision}`);
   } finally { await f.cleanup(); }
 });
 
