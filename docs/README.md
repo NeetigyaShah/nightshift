@@ -1,6 +1,6 @@
 # NightCrew · start here
 
-**Active release: [#2 — duplicates, history and regressions](https://github.com/NeetigyaShah/nightshift/issues/2).** [#1 — triage and labeling](https://github.com/NeetigyaShah/nightshift/issues/1) merged to `main` in PR #11 (`8233cc0`); its live proof is carried by #5. Build only the active feature until a maintainer can use it independently. The label `ready-for-agent` means specified, not cleared to start out of order.
+**Active release: [#3 — isolated repair](https://github.com/NeetigyaShah/nightshift/issues/3).** [#1](https://github.com/NeetigyaShah/nightshift/issues/1) merged in PR #11 (`8233cc0`) and [#2](https://github.com/NeetigyaShah/nightshift/issues/2) in PRs #12–#17 (`b69f4d3`). Live proof for both is carried by #5. Build only the active feature until a maintainer can use it independently. The label `ready-for-agent` means specified, not cleared to start out of order.
 
 New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
@@ -20,7 +20,7 @@ Run `npm run check` and `npm test` with Node 22.24 or newer: `$LOCALAPPDATA/Nigh
 
 ## Current evidence and next move
 
-- Issue #2 integration builds on PR #16 (`8d93c9d`) with verdicts, admission, regression records and delivery in `ac0bd14`. [History checks](history.md#independent-review-and-delivery) use local fixtures. Keep publication disabled until authorized. Verify Sonar on the combined head; no live acceptance claimed.
+- Issue #2 (merged, `b69f4d3`; Sonar gate OK on the merged head): verdicts, admission, regression records and delivery, fixture-verified (132 tests, 131 passed, 1 Windows skip). [History checks](history.md#independent-review-and-delivery). Publication stays off by default. Not proven: live GitHub effects, the Linux runner and the six-hour campaign (#5, #10).
 
 - At `2ef805d` the TypeScript control plane has Omega jobs, persistence, nine discovery inputs and guarded publication. Detection is not completed remediation. The bundled Linux broker cannot yet execute the full model repair path. GitHub labels and comments for ordinary triage still need live proof.
 - Arnav's [pilot candidate](https://github.com/NeetigyaShah/nightshift/compare/2ef805d...40a4e4c) adds a no-write single-issue workflow, bounded inspection rounds, restart tests and a separate document-grounded config demo. It is not a live labeling release. Keep the evidence/recovery work; do not require the optional model endpoint or an operational patch worker just to classify an issue.

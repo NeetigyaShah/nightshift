@@ -37,7 +37,7 @@ Use [Issue #1's Sonar procedure](retro-issue-1.md#sonar-triage). Compare the exa
 
 ## Open follow-ups
 
-- [ ] Reconcile the builder's unpublished verdict with the integration version. Publish one reviewed candidate and attach its checks, exact Sonar analysis and merge receipt.
+- [x] Reconciled. #12–#16 merged in order, then #17 added admission, evidence review, delivery and regression proof (`b69f4d3`, Sonar gate OK). Arnav's `issue-history-verdict.ts` kernel is kept but not wired; **wire it into the review path or delete it** so there is one verdict implementation.
 - [ ] Confirm `run` → `report` on the combined candidate for duplicate, weak match, simultaneous reports, interruption/reopen, shipped and unshipped fixes, and a returning regression. Verify the report explains what the previous fix changed.
 - [ ] Keep authorized live success/refusal, isolated Linux execution, a separate restart drill and continuous six-hour evidence visible under #5/#10. Local fixtures do not qualify.
 - [ ] Before #3 implementation, identify the authorized target, Linux host, Vortex project access and a failing scenario. Start with a refusal when a prerequisite is missing.
