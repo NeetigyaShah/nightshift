@@ -5,14 +5,20 @@ export const historyCandidateLimits = Object.freeze({ pageItems: 40, pagesPerBat
 
 type Repository = Readonly<IssueTriagePacket['repository']>;
 type Subject = Readonly<Pick<IssueTriagePacket['issue'], 'number' | 'revision' | 'title' | 'body'>>;
-type Entry = { kind: 'issue'; state: 'open' | 'closed' } | { kind: 'pull'; state: 'merged' };
+// `closed` on a pull request means closed without merge; the adapter must report merged separately.
+type Entry = { kind: 'issue'; state: 'open' | 'closed' } | { kind: 'pull'; state: 'open' | 'closed' | 'merged' };
 const hintKinds = ['error', 'symbol', 'symptom'] as const;
 const matchKinds = [...hintKinds, 'title'] as const;
 type Hint = Readonly<{ kind: typeof hintKinds[number]; text: string }>;
+/** The caller supplies optional error, symbol and symptom hints. Without them, retrieval is title-only. */
 export type HistoryQuery = Readonly<{ repository: Repository; subject: Subject; hints?: readonly Hint[] }>;
+/** Supply full original text so that clipping is visible and repeated versions can be compared. */
 export type HistoryRecord = Readonly<Entry & { repository: Repository; number: number; title: string; body: string }>;
 
-type Span = Readonly<{ field: 'title' | 'body'; offset: number; length: number }>;
+const fields = ['title', 'body'] as const;
+type TextField = typeof fields[number];
+const textLimits = { title: 240, body: 4000 } as const;
+type Span = Readonly<{ field: TextField; offset: number; length: number }>;
 type Reason = Readonly<{ kind: typeof matchKinds[number]; hits: readonly Readonly<{ subject: Span; candidate: Span }>[] }>;
 /** Locators into the exact snapshot text (UTF-16 offsets). This is a retrieval lead, not an equivalence claim. */
 export type HistoryCandidate = Readonly<Entry & { number: number; reasons: readonly Reason[] }>;
@@ -23,10 +29,8 @@ const object = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Arr
 const natural = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 const positive = (v: unknown): v is number => natural(v) && v > 0;
 const unsafe = /[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u;
-const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max && !unsafe.test(v);
-const line = (v: unknown, max: number): v is string => text(v, max) && !!v && v.trim() === v && !/[\n\t]/u.test(v);
-const title = (v: unknown): v is string => line(v, 240);
-const body = (v: unknown): v is string => text(v, 4000);
+const text = (v: unknown, max?: number): v is string => typeof v === 'string' && (max === undefined || v.length <= max) && !unsafe.test(v);
+const line = (v: unknown, max?: number): v is string => text(v, max) && !!v && v.trim() === v && !/[\n\t]/u.test(v);
 const digest = (v: unknown): v is string => typeof v === 'string' && v.length === 64 && /^[a-f0-9]{64}$/u.test(v);
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const wordPattern = /[\p{L}\p{N}\p{M}_]+/gu;
@@ -44,7 +48,7 @@ function normalizeQuery(v: unknown) {
   if (!object(v) || !object(v.subject)) return;
   const repo = repository(v.repository);
   const { number, revision, title: t, body: b } = v.subject;
-  if (!repo || !positive(number) || !digest(revision) || !title(t) || !body(b)) return;
+  if (!repo || !positive(number) || !digest(revision) || !line(t, textLimits.title) || !text(b, textLimits.body)) return;
   const hints: Hint[] = [];
   if (v.hints !== undefined) {
     if (!Array.isArray(v.hints) || v.hints.length > 12) return;
@@ -65,39 +69,42 @@ function normalizeQuery(v: unknown) {
 type Query = NonNullable<ReturnType<typeof normalizeQuery>>;
 function entry(v: Fields): Entry | undefined {
   if (v.kind === 'issue' && (v.state === 'open' || v.state === 'closed')) return { kind: v.kind, state: v.state };
-  if (v.kind === 'pull' && v.state === 'merged') return { kind: v.kind, state: v.state };
+  if (v.kind === 'pull' && (v.state === 'open' || v.state === 'closed' || v.state === 'merged')) return { kind: v.kind, state: v.state };
 }
 
 function record(v: unknown, scope: Repository) {
-  if (!object(v) || !positive(v.number) || !title(v.title) || !body(v.body)) return;
+  if (!object(v) || !positive(v.number)) return;
   const repo = repository(v.repository), category = entry(v);
-  if (!category || repo?.id !== scope.id || repo.slug !== scope.slug) return;
+  if (!category || repo?.id !== scope.id || repo.slug !== scope.slug || !line(v.title) || !text(v.body)) return;
   return { category, number: v.number, title: v.title, body: v.body };
 }
 
 type NormalizedRecord = NonNullable<ReturnType<typeof record>>;
-type MatchText = Pick<Subject, 'title' | 'body'>;
-const fields = ['title', 'body'] as const;
+type MatchText = Pick<Subject, TextField>;
+// Boundary context (a dot plus a Unicode code point) prevents a clipped token from appearing exact.
+const prefixWithBoundary = (value: string, field: TextField) => value.slice(0, textLimits[field] + 3);
+const prefixWords = (value: string, field: TextField) => words(prefixWithBoundary(value, field))
+  .filter(w => w.offset + w.length <= textLimits[field]);
 const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function hintSpan(value: MatchText, hint: Hint): Span | undefined {
   for (const field of fields) {
-    const content = value[field];
     if (hint.kind === 'symptom') {
-      const tokens = words(content), phrase = words(hint.text).map(w => w.token);
+      const tokens = prefixWords(value[field], field), phrase = words(hint.text).map(w => w.token);
       const index = tokens.findIndex((_, i) => phrase.every((w, j) => tokens[i + j]?.token === w));
       if (index < 0) continue;
       const first = tokens[index]!, last = tokens[index + phrase.length - 1]!;
       return { field, offset: first.offset, length: last.offset + last.length - first.offset };
     }
+    const content = prefixWithBoundary(value[field], field);
     const match = hint.kind === 'symbol' ? [...content.matchAll(symbolPattern)].find(m => m[0] === hint.text)
       : new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_$])${escapeRegex(hint.text)}(?![\\p{L}\\p{N}\\p{M}_$])`, 'u').exec(content);
-    if (match) return { field, offset: match.index, length: match[0].length };
+    if (match && match.index + match[0].length <= textLimits[field]) return { field, offset: match.index, length: match[0].length };
   }
 }
 
 function titleReason(subject: string, candidate: string): Reason | undefined {
-  const tokens = words(candidate);
+  const tokens = prefixWords(candidate, 'title');
   const hits: Reason['hits'][number][] = [];
   const seen = new Set<string>();
   for (const left of words(subject)) {
@@ -128,35 +135,48 @@ function match(query: Query, row: NormalizedRecord): HistoryCandidate | undefine
   if (reasons.length) return { ...row.category, number: row.number, reasons };
 }
 
+/** Per-page coverage, independent of the shortlist. `searched` includes nonmatches and excludes the subject and repeats. */
+export type HistoryPageCoverage = Readonly<{
+  searched: number;
+  /** Of `searched`, records with neither field clipped, even when the query is title-only. */
+  fullySearched: number;
+  /** One entry per eligible record clipped, in number order; fields are in title/body order. */
+  clippedRecords: readonly Readonly<{ number: number; fields: readonly TextField[] }>[];
+}>;
+
 function select(query: Query, rows: readonly NormalizedRecord[]) {
-  const groups = new Map<number, NormalizedRecord | null>();
+  const groups = new Map<number, NormalizedRecord>();
   for (const row of rows) {
-    if (row.number === query.subject.number) continue;
     const previous = groups.get(row.number);
     if (previous === undefined) groups.set(row.number, row);
-    else if (previous && (previous.category.kind !== row.category.kind || previous.category.state !== row.category.state ||
-        previous.title !== row.title || previous.body !== row.body)) groups.set(row.number, null);
+    else if (previous.category.kind !== row.category.kind || previous.category.state !== row.category.state ||
+        previous.title !== row.title || previous.body !== row.body) return;
   }
   let searched = 0;
+  const clippedRecords: HistoryPageCoverage['clippedRecords'][number][] = [];
   const candidates: HistoryCandidate[] = [];
   for (const row of groups.values()) {
-    if (!row) continue;
+    if (row.number === query.subject.number) continue;
     searched++;
+    const clipped = fields.filter(field => row[field].length > textLimits[field]);
+    if (clipped.length) clippedRecords.push({ number: row.number, fields: clipped });
     const candidate = match(query, row);
     if (candidate) candidates.push(candidate);
   }
-  return { searched, candidates };
+  return { coverage: { searched, fullySearched: searched - clippedRecords.length,
+    clippedRecords: clippedRecords.sort((a, b) => a.number - b.number) }, candidates };
 }
 
-/** Pure ranking for one bounded collection. Reject invalid rows, collapse identical records, and discard conflicting identities. */
+/** Pure ranking by original prefixes (240 title / 4,000 body UTF-16 units). Invalid rows are excluded; conflicting versions refuse the set. */
 export function retrieveHistoryCandidates(query: HistoryQuery, records: readonly HistoryRecord[]):
-  ({ status: 'ok'; searched: number; matched: number } & Shortlist) | { status: 'invalid-input' | 'record-limit' } {
+  ({ status: 'ok'; matched: number } & HistoryPageCoverage & Shortlist) | { status: 'invalid-input' | 'record-limit' | 'snapshot-conflict' } {
   const scope = normalizeQuery(query);
   if (!scope || !Array.isArray(records)) return { status: 'invalid-input' };
   if (records.length > historyCandidateLimits.pageItems) return { status: 'record-limit' };
-  const rows = records.flatMap(row => record(row, scope.repository) ?? []);
-  const { searched, candidates } = select(scope, rows);
-  return { status: 'ok', searched, matched: candidates.length, truncated: candidates.length > historyCandidateLimits.shortlist,
+  const selected = select(scope, records.flatMap(row => record(row, scope.repository) ?? []));
+  if (!selected) return { status: 'snapshot-conflict' };
+  const { coverage, candidates } = selected;
+  return { status: 'ok', ...coverage, matched: candidates.length, truncated: candidates.length > historyCandidateLimits.shortlist,
     candidates: candidates.sort(rank).slice(0, historyCandidateLimits.shortlist) };
 }
 
@@ -165,15 +185,18 @@ export type HistoryPage = Readonly<{
   records: readonly HistoryRecord[];
 } & ({ complete: true; nextCursor: null } | { complete: false; nextCursor: string })>;
 
+const checkpointVersion = 2;
 export type HistoryCheckpoint = Readonly<{
-  version: 1;
+  version: typeof checkpointVersion;
   binding: string;
   cursor: string | null;
   complete: boolean;
   beforeNumber: number | null;
   pages: number;
-  /** Distinct eligible records evaluated, including nonmatches; excludes self and discarded conflicts. */
+  /** Distinct eligible records evaluated, including nonmatches; excludes self and identical repeats. */
   searched: number;
+  /** Of `searched`, records with at least one clipped field. */
+  clipped: number;
   matched: number;
   candidates: readonly HistoryCandidate[];
 }>;
@@ -183,14 +206,14 @@ export type HistoryBatch = Readonly<{
   snapshot: string;
   checkpoint?: unknown;
   readPage(request: HistoryPageRequest): Promise<HistoryPage>;
-  persist(checkpoint: HistoryCheckpoint): Promise<void>;
+  persist(checkpoint: HistoryCheckpoint, coverage: HistoryPageCoverage): Promise<void>;
 }>;
 
-type Progress = { checkpoint: HistoryCheckpoint; truncated: boolean };
+type Progress = { checkpoint: HistoryCheckpoint; truncated: boolean; fullySearched: number };
 export type HistoryBatchResult =
   | { status: 'invalid-input' | 'invalid-checkpoint' }
   | ({ status: 'partial' | 'complete' } & Progress)
-  | ({ status: 'interrupted'; reason: 'source-failed' | 'invalid-page' | 'save-failed' } & Progress);
+  | ({ status: 'interrupted'; reason: 'source-failed' | 'invalid-page' | 'snapshot-conflict' | 'save-failed' } & Progress);
 
 const opaque = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 1024 && !/[\x00-\x1f\x7f]/u.test(v);
 const keys = (v: Fields, names: readonly string[]) => Object.keys(v).length === names.length && names.every(k => Object.hasOwn(v, k));
@@ -212,7 +235,7 @@ function savedCandidate(v: unknown, query: Query): v is HistoryCandidate {
     for (const hit of reason.hits) {
       if (!object(hit) || !keys(hit, ['subject', 'candidate']) ||
           !span(hit.subject, { title: query.subject.title.length, body: query.subject.body.length }) ||
-          !span(hit.candidate, { title: 240, body: 4000 }) ||
+          !span(hit.candidate, textLimits) ||
           (reason.kind === 'title' && (hit.subject.field !== 'title' || hit.candidate.field !== 'title'))) return false;
     }
   }
@@ -220,9 +243,9 @@ function savedCandidate(v: unknown, query: Query): v is HistoryCandidate {
 }
 
 function validCheckpoint(v: unknown, query: Query, binding: string): v is HistoryCheckpoint {
-  if (!object(v) || !keys(v, ['version', 'binding', 'cursor', 'complete', 'beforeNumber', 'pages', 'searched', 'matched', 'candidates']) ||
-      v.version !== 1 || v.binding !== binding || typeof v.complete !== 'boolean' || !natural(v.pages) || !natural(v.searched) ||
-      !natural(v.matched) || v.matched > v.searched || v.searched > v.pages * historyCandidateLimits.pageItems ||
+  if (!object(v) || !keys(v, ['version', 'binding', 'cursor', 'complete', 'beforeNumber', 'pages', 'searched', 'clipped', 'matched', 'candidates']) ||
+      v.version !== checkpointVersion || v.binding !== binding || typeof v.complete !== 'boolean' || !natural(v.pages) || !natural(v.searched) ||
+      !natural(v.clipped) || v.clipped > v.searched || !natural(v.matched) || v.matched > v.searched || v.searched > v.pages * historyCandidateLimits.pageItems ||
       !Array.isArray(v.candidates) || v.candidates.length !== Math.min(v.matched, historyCandidateLimits.shortlist)) return false;
   if (v.pages === 0) return !v.complete && v.cursor === null && v.beforeNumber === null;
   if (v.complete ? v.cursor !== null : !opaque(v.cursor)) return false;
@@ -237,7 +260,8 @@ function validCheckpoint(v: unknown, query: Query, binding: string): v is Histor
   return true;
 }
 
-function acceptPage(value: unknown, checkpoint: HistoryCheckpoint, query: Query): HistoryCheckpoint | undefined {
+function acceptPage(value: unknown, checkpoint: HistoryCheckpoint, query: Query):
+  { checkpoint: HistoryCheckpoint; coverage: HistoryPageCoverage } | 'snapshot-conflict' | undefined {
   if (!object(value) || typeof value.complete !== 'boolean' || !Array.isArray(value.records) ||
       value.records.length > historyCandidateLimits.pageItems) return;
   const cursor = value.nextCursor;
@@ -250,45 +274,54 @@ function acceptPage(value: unknown, checkpoint: HistoryCheckpoint, query: Query)
     beforeNumber = Math.min(beforeNumber ?? row.number, row.number);
     rows.push(row);
   }
-  const { searched, candidates } = select(query, rows);
+  const selected = select(query, rows);
+  if (!selected) return 'snapshot-conflict';
+  const { coverage, candidates } = selected;
   const next = { ...checkpoint, cursor: typeof cursor === 'string' ? cursor : null, beforeNumber, complete: value.complete,
-    pages: checkpoint.pages + 1, searched: checkpoint.searched + searched, matched: checkpoint.matched + candidates.length,
+    pages: checkpoint.pages + 1, searched: checkpoint.searched + coverage.searched,
+    clipped: checkpoint.clipped + coverage.clippedRecords.length, matched: checkpoint.matched + candidates.length,
     candidates: [...checkpoint.candidates, ...candidates].sort(rank).slice(0, historyCandidateLimits.shortlist) };
-  if (natural(next.pages) && natural(next.searched) && natural(next.matched)) return next;
+  if (natural(next.pages) && natural(next.searched) && natural(next.matched)) return { checkpoint: next, coverage };
 }
 
 /**
  * Neetigya's later run/report adapter owns authorization, I/O and serialized checkpoint writes. It must traverse
- * one immutable, authorized snapshot of ALL open/closed issues and merged PRs (no title/date filter), with descending,
- * nonoverlapping GitHub number ranges across pages. Rows may be unordered within a page. It must retain the exact text
- * used for citations, provide stable, non-secret snapshot/continuation tokens, and signal completion only at the end.
- * Tokens are never interpreted as URLs or numbers. The cross-page number boundary catches overlaps without an unbounded ID set.
- * A malformed, foreign or overlapping page is not acknowledged; same-page conflicting identities are discarded.
+ * one immutable, authorized snapshot of all issues and PRs (open, closed without merge, and merged where applicable),
+ * with no title/date filter and descending, nonoverlapping GitHub number ranges. Rows may be unordered within a page.
+ * Supply full original text, stable non-secret snapshot/continuation tokens, and signal completion only at the end.
+ * Tokens are opaque. Malformed, foreign, or overlapping pages are not acknowledged. Identical same-page repeats count
+ * once; conflicting versions (including text beyond the prefix) refuse the page. On conflict, refresh the snapshot and
+ * restart the scan rather than skip the page or carry forward its old checkpoint.
  *
- * Persist each accepted page atomically (including the final one) and resolve only when durable. The module keeps the
- * last acknowledged checkpoint on failure; reload durable state before retrying if a write's outcome is uncertain.
- * Resume with that serialized checkpoint and the same binding. `partial` means more pages remain; `truncated` means
- * the eligible matches seen so far exceed the shortlist, independent of scan completion. Neither rank nor absence proves a verdict.
+ * Atomically persist the checkpoint and bounded coverage report for each accepted page, including the final one, and
+ * acknowledge only when durable. The report identifies clipped fields even for unranked records. Only cumulative counts
+ * go into the checkpoint. On failure, use the last acknowledged checkpoint; if a write outcome is uncertain, reload durable state.
+ * Version 1 checkpoints must be discarded and rescanned. Resume version 2 with the same query and snapshot binding.
+ * `complete` means traversal ended, not full text coverage. `fullySearched` excludes clipped records; `truncated` means
+ * observed matches exceed the shortlist. Neither rank nor absence proves a verdict.
  */
 export async function scanHistoryCandidates(input: HistoryBatch): Promise<HistoryBatchResult> {
   const query = normalizeQuery(input.query);
   const { snapshot, checkpoint: saved, readPage, persist } = input;
   if (!query || !opaque(snapshot) || typeof readPage !== 'function' || typeof persist !== 'function') return { status: 'invalid-input' };
-  const binding = createHash('sha256').update(JSON.stringify([1, snapshot, query])).digest('hex');
+  const binding = createHash('sha256').update(JSON.stringify([checkpointVersion, snapshot, query])).digest('hex');
   if (saved !== undefined && !validCheckpoint(saved, query, binding)) return { status: 'invalid-checkpoint' };
-  let checkpoint: HistoryCheckpoint = saved === undefined ? { version: 1, binding, cursor: null, complete: false,
-    beforeNumber: null, pages: 0, searched: 0, matched: 0, candidates: [] } : structuredClone(saved);
-  const progress = (): Progress => ({ checkpoint, truncated: checkpoint.matched > checkpoint.candidates.length });
+  let checkpoint: HistoryCheckpoint = saved === undefined ? { version: checkpointVersion, binding, cursor: null, complete: false,
+    beforeNumber: null, pages: 0, searched: 0, clipped: 0, matched: 0, candidates: [] } : structuredClone(saved);
+  const progress = (): Progress => ({ checkpoint, truncated: checkpoint.matched > checkpoint.candidates.length,
+    fullySearched: checkpoint.searched - checkpoint.clipped });
   for (let i = 0; !checkpoint.complete && i < historyCandidateLimits.pagesPerBatch; i++) {
     let page: HistoryPage;
     try {
       page = await readPage({ repository: { ...query.repository }, snapshot, cursor: checkpoint.cursor, limit: historyCandidateLimits.pageItems });
     } catch { return { status: 'interrupted', reason: 'source-failed', ...progress() }; }
     const next = acceptPage(page, checkpoint, query);
-    if (!next) return { status: 'interrupted', reason: 'invalid-page', ...progress() };
-    try { await persist(structuredClone(next)); }
+    if (!next || next === 'snapshot-conflict') {
+      return { status: 'interrupted', reason: next ?? 'invalid-page', ...progress() };
+    }
+    try { await persist(structuredClone(next.checkpoint), next.coverage); }
     catch { return { status: 'interrupted', reason: 'save-failed', ...progress() }; }
-    checkpoint = next;
+    checkpoint = next.checkpoint;
   }
   return { status: checkpoint.complete ? 'complete' : 'partial', ...progress() };
 }
