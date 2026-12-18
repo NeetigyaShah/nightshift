@@ -90,12 +90,38 @@ test('same title and shared symptoms do not suppress different causes; unrelated
   assert.equal(calls, 2);
 });
 
-test('a title or invented body quote cannot turn two affirmative opinions into a claim', async t => {
+test('malformed opinions and invalid citations leave admission pending without a self-claim', async t => {
   const { journal, add, admission } = setup(t);
   const first = add(1, a), second = add(2, b);
-  const gate = admission(journal, async role => approve(role === 'detective' ? title : b, 'Invented evidence for the reported cause.'));
-  await gate.admit(first);
-  assert.deepEqual(await gate.admit(second), { canonical: second.id });
+  for (const malformed of ['not JSON', '{"sameCause":false,"extra":true}', '{"sameCause":true}',
+    approve(title, a), approve(b, 'Invented evidence for the reported cause.')]) {
+    const gate = admission(journal, async role => role === 'detective' ? malformed : approve(b, a));
+    await gate.admit(first);
+    assert.equal(await gate.admit(second), undefined);
+    assert.equal(gate.claim(second), undefined);
+    assert.ok(journal.pending(clock).some(row => row.id === second.id));
+  }
+});
+
+test('SQLite restart retries a pending admission after an opinion outage', async t => {
+  const { journal, open, add, admission } = setup(t);
+  const first = add(1, a), second = add(2, b);
+  const offline = admission(journal, async role => {
+    if (role === 'detective') throw new Error('opinion service unavailable');
+    return approve(b, a);
+  });
+  assert.deepEqual(await offline.admit(first), { canonical: first.id });
+  assert.equal(await offline.admit(second), undefined);
+  assert.equal(offline.claim(second), undefined);
+  journal.close();
+
+  const reopened = open();
+  const online = admission(reopened, async () => approve(b, a));
+  const pending = reopened.case(second.id)!;
+  assert.ok(reopened.pending(clock).some(row => row.id === pending.id));
+  assert.equal(online.claim(pending), undefined);
+  assert.deepEqual(await online.admit(pending), { canonical: first.id });
+  assert.equal(online.claim(pending)?.canonical, first.id);
 });
 
 test('reopening SQLite reuses a confirmed claim without inference, but a changed revision needs a new claim', async t => {

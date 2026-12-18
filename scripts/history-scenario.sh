@@ -6,7 +6,17 @@ umask 077
 exec 2>/dev/null
 export PATH=/usr/bin:/bin LC_ALL=C
 
-reject() { exit 1; }
+reject() {
+    local code
+    case ${1:-} in
+        bus) code=missing-bus ;;
+        pipeline) code=execution-pipeline-failed ;;
+        result) code=invalid-result ;;
+        *) code=setup-failed ;;
+    esac
+    /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/logger -t nightcrew-history -- "$code" </dev/null >/dev/null || :
+    exit 1
+}
 
 # Require canonical paths and forbid symlinks or non-root writers anywhere
 # along the path. The operator must also control the bare Git store's contents
@@ -59,8 +69,9 @@ IFS=: read -r _ _ account_uid _ _ home _ <<< "$account"
 [[ $account_uid == "$EUID" && $home =~ ^/[a-zA-Z0-9_./-]+$ && -d $home && $home != "$repo" && $home != "$repo/"* ]] || reject
 [[ $(/usr/bin/realpath -e -- "$home") == "$home" ]] || reject
 runtime=/run/user/$EUID
-[[ -d $runtime && ! -L $runtime && -S $runtime/bus ]] || reject
-[[ $(/usr/bin/stat -c '%u %a' -- "$runtime") == "$EUID 700" ]] || reject
+[[ -d $runtime ]] || reject bus
+[[ ! -L $runtime && $(/usr/bin/stat -c '%u %a' -- "$runtime") == "$EUID 700" ]] || reject
+[[ -S $runtime/bus ]] || reject bus
 clean=(/usr/bin/env -i "PATH=$PATH" LC_ALL=C "HOME=$home" "XDG_RUNTIME_DIR=$runtime"
     "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus")
 
@@ -99,14 +110,14 @@ reply=$(
         --read-only --read-only-tmpfs=false --tmpfs=/tmp:rw,nosuid,nodev,size=64m \
         --image-volume=ignore --systemd=false --http-proxy=false --log-driver=none \
         --ulimit=core=0:0 "$image" |
-    /usr/bin/head -c 6 | /usr/bin/od -An -v -tx1
-) || reject
+    { /usr/bin/head -c 6 || exit 1; /usr/bin/cat >/dev/null; } | /usr/bin/od -An -v -tx1
+) || reject pipeline
 
 # Match bytes, not trimmed text. Allow a bare token or one trailing LF.
 case $reply in
     ' 70 61 73 73'|' 70 61 73 73 0a') result=pass ;;
     ' 66 61 69 6c'|' 66 61 69 6c 0a') result=fail ;;
     ' 73 6b 69 70'|' 73 6b 69 70 0a') result=skip ;;
-    *) reject ;;
+    *) reject result ;;
 esac
 printf '{"sha":"%s","result":"%s"}\n' "$sha" "$result"

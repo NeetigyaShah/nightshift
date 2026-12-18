@@ -92,6 +92,18 @@ test('flaky results and invalid runner receipts fail closed without raw output',
   }
 });
 
+test('an exhausted proof deadline yields uncertainty without a culprit', async t => {
+  const { commit, prove } = fixture(t);
+  const fix = commit(), base = commit(fix);
+  let first = true;
+  t.mock.method(performance, 'now', () => {
+    if (!first) return 120_000;
+    first = false;
+    return 0;
+  });
+  assert.deepEqual(await prove(fix, base), { status: 'uncertain', reason: 'proof-timeout' });
+});
+
 test('rejects non-commit objects, noncanonical hashes and relative executable paths', async t => {
   const { repo, tree, commit, prove } = fixture(t);
   const fix = commit(), base = commit(fix);

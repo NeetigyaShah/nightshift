@@ -24,7 +24,9 @@ function bodyQuote(value: unknown, issue: IssueTriagePacket['issue']): boolean {
   return start >= 0 && issue.body.indexOf(value, start + 1) === -1;
 }
 
-async function equivalent(left: Pinned, right: Pinned, opinion: Opinion): Promise<boolean> {
+type Equivalence = 'match' | 'different' | 'unknown';
+
+async function equivalent(left: Pinned, right: Pinned, opinion: Opinion): Promise<Equivalence> {
   // Do not send titles or the other role's answer. Both roles see the same exact frozen bodies.
   const data = JSON.stringify({ left: left.packet.issue.body, right: right.packet.issue.body });
   const prompt = 'ADMISSION: independently verify the same concrete cause or requested behavior in both reports. ' +
@@ -36,12 +38,15 @@ async function equivalent(left: Pinned, right: Pinned, opinion: Opinion): Promis
     try {
       const focus = role === 'detective' ? 'Identify the specific shared mechanism.' : 'Look for conflicting details and alternative causes.';
       const answer = await opinion(role, `${prompt}\n${focus}\nDATA ${data}`);
-      const result = answer.length <= 4096 ? record(JSON.parse(answer)) : undefined;
-      return result?.sameCause === true && Object.keys(result).length === 3 &&
-        bodyQuote(result.leftQuote, left.packet.issue) && bodyQuote(result.rightQuote, right.packet.issue);
-    } catch { return false; /* A failed or invalid opinion never suppresses investigation. */ }
+      const result = typeof answer === 'string' && answer.length <= 4096 ? record(JSON.parse(answer)) : undefined;
+      if (result?.sameCause === false && Object.keys(result).length === 1) return 'different';
+      if (result?.sameCause === true && Object.keys(result).length === 3 &&
+          bodyQuote(result.leftQuote, left.packet.issue) && bodyQuote(result.rightQuote, right.packet.issue)) return 'match';
+      return 'unknown';
+    } catch { return 'unknown'; }
   }));
-  return evidence.every(Boolean);
+  if (evidence.includes('unknown')) return 'unknown';
+  return evidence.every(result => result === 'match') ? 'match' : 'different';
 }
 
 export function followerDecision(packet: IssueTriagePacket): TriageDecision {
@@ -116,7 +121,12 @@ export function createHistoryAdmission(journal: TriageJournal, repositoryId: str
       let canonical = row.id;
       if (before.subject) for (const candidate of before.candidates ?? []) {
         if (!takeComparison()) return undefined;
-        if (await equivalent(before.subject, candidate, opinion)) { canonical = candidate.id; break; }
+        const comparison = await equivalent(before.subject, candidate, opinion);
+        if (comparison === 'unknown') {
+          assertOwned();
+          return undefined;
+        }
+        if (comparison === 'match') { canonical = candidate.id; break; }
       }
       const result = fenced(() => {
         const current = snapshot(row);

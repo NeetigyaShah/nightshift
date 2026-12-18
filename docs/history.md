@@ -54,6 +54,8 @@ Set the exact authorized repository ID and configured slug. Provision a **differ
 
 ## Independent review and delivery
 
+If an admission opinion is unavailable or malformed, the report stays pending without a canonical claim. The next pass compares it again. A pending report is not evidence of a separate cause.
+
 The runtime enables the built-in timeout synonym group. To bind a maintainer decision to a specific reviewed comment, set `NIGHTCREW_HISTORY_TRACKER` or `NIGHTCREW_HISTORY_VETO` to `repositoryId:number:commentId:revision`. Use the lowercase SHA-256 of the UTF-8 JSON array `[commentId, updatedAt, body]` (decimal ID string, UTC timestamp with milliseconds and original body, no extra whitespace). Edits revoke tracker authority but cannot lift a veto on the same comment ID. Never infer authority from comment text.
 
 Leave `triage.history.review` unset for retrieval only. Set it to `report` for independent adjudication, keeping both triage effect switches off for a read-only pilot. Two fresh confined Tirion contexts must agree and cite distinct passages in each discussion. The Omega workflow saves the finding before attempting effects. Read `entries[].history.review` for the outcome, evidence locations, target URL and delivery receipts. Unavailable, incomplete and uncertain evidence never authorizes a duplicate write.
@@ -65,6 +67,8 @@ A proven regression has its own durable case linked to the incoming issue, subst
 Focused verification: `npm run check` and `node --test test/issue-history*.test.ts test/issue-triage*.test.ts test/triage-worker.test.ts`. These include review, effects, proof, restart and admission tests, not live GitHub or Linux sandbox qualification.
 
 ## Functional regression proof
+
+`proof-timeout` means the execution budget expired; it is not a bad revision or a malformed runner response. On Linux check the system journal for the runner's fixed stage codes (setup, user bus, execution or output). Keep raw child output out of shared logs.
 
 Use an operator-controlled, complete bare mirror as `repos[0].path`. Populate `refs/nightcrew/releases/` only from independently verified shipped releases; `shipped: false` means no containing release in that inventory. Verify inventory completeness before drawing a release conclusion. Tags alone are not evidence.
 

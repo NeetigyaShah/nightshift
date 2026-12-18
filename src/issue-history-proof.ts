@@ -36,15 +36,25 @@ async function gitExecutable(repo: string): Promise<string> {
   throw new Error('git-unavailable');
 }
 
+const proofTimeout = Symbol('proof-timeout');
+
 function run(file: string, args: string[], env: NodeJS.ProcessEnv, deadline: number, cap: number, timeout: number) {
-  return new Promise<{ code: number | null; stdout: string }>((resolve) => {
+  return new Promise<{ code: number | null; stdout: string }>((resolve, reject) => {
     const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0) return resolve({ code: null, stdout: '' });
+    if (remaining <= 0) return reject(proofTimeout);
+    // Track our own timeout: execFile can also kill the child for exceeding maxBuffer.
+    let timedOut = false;
     const child = execFile(file, args, { cwd: dirname(file), env, shell: false, windowsHide: true,
-      encoding: 'utf8', timeout: Math.min(timeout, remaining), killSignal: 'SIGKILL', maxBuffer: cap }, (err, stdout) => {
+      encoding: 'utf8', killSignal: 'SIGKILL', maxBuffer: cap }, (err, stdout) => {
+      clearTimeout(timer);
+      if (timedOut || performance.now() >= deadline) return reject(proofTimeout);
       const code = err ? (typeof err.code === 'number' && !err.killed && !err.signal ? err.code : null) : 0;
       resolve({ code, stdout: code === 0 ? stdout : '' });
     });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, Math.min(timeout, remaining));
     child.stdin?.end();
   });
 }
@@ -143,7 +153,7 @@ export async function proveHistory(repoPath: string, fix: string, base: string, 
     }
     if (ambiguity || !firstBad) return uncertain(ambiguity ?? 'first-bad-unavailable');
     return { status: 'regression', reason: 'first-bad-confirmed', ...evidence, firstBad };
-  } catch {
-    return uncertain('proof-unavailable');
+  } catch (error) {
+    return uncertain(error === proofTimeout || performance.now() >= deadline ? 'proof-timeout' : 'proof-unavailable');
   }
 }
