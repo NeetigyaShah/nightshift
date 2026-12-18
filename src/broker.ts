@@ -73,6 +73,16 @@ async function privateDirectory(path: string) {
   if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o777) !== 0o700 || await realpath(path) !== path) throw Error('Private worker state required');
 }
 
+export function parseWorkerTreeEntry(line: string) {
+  const header = /^(100644|100755) blob ([a-f0-9]{40})\t/.exec(line);
+  if (!header || line.length > LIMIT) throw Error('Target tree has unsupported entries');
+  const path = line.slice(header[0].length);
+  if (!path) throw Error('Target tree has unsupported entries');
+  // ls-tree -z supports whitespace (including newlines) in names, but never NUL.
+  for (const character of path) if (character.codePointAt(0) === 0) throw Error('Target tree has unsupported entries');
+  return { path, mode: header[1], oid: header[2] };
+}
+
 function workerContents(root: string, caseRoot: string, bind: Binding, revision: string): Contents {
   const modelGit = (args: string[], input?: string, index?: string) => git(root, args, input, index, 6_000);
   const entries = async (commit: string) => {
@@ -80,9 +90,8 @@ function workerContents(root: string, caseRoot: string, bind: Binding, revision:
     if (lines.length > 240) throw Error('Target tree exceeds pilot bound');
     const files = new Map<string, { mode: string; oid: string }>();
     for (const line of lines) {
-      const m = /^(100644|100755) blob ([a-f0-9]{40})\t([^\x00]+)(?![\s\S])/.exec(line);
-      if (!m) throw Error('Target tree has unsupported entries');
-      files.set(m[3], { mode: m[1], oid: m[2] });
+      const { path, mode, oid } = parseWorkerTreeEntry(line);
+      files.set(path, { mode, oid });
     }
     return files;
   };

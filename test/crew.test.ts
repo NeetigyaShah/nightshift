@@ -9,9 +9,9 @@ import { test as nodeTest } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createWorkQueue, createWorkQueueSqliteEventStore } from '@future-agi/omega-core';
 import { run, type Services } from '../src/crew.ts';
-import { readPilotScenarioReceipt } from '../src/repair.ts';
+import { readPilotScenarioReceipt, requireApprovedScenario } from '../src/repair.ts';
 import { Store, signalKey } from '../src/store.ts';
-import type { PilotScenario, ScenarioObservation } from '../src/pilot.ts';
+import { pilotEvidenceText, pilotRejectionFeedback, pilotVersion, type PilotScenario, type PilotVerification, type ScenarioObservation } from '../src/pilot.ts';
 import type { Assessment, Config, Repair, RepairAttempt, Signal } from '../src/types.ts';
 
 // The hard-kill test can launch this file as the fixture worker without registering tests.
@@ -222,6 +222,7 @@ test('failed browser or Git verification never routes to the publisher', { timeo
 // The live broker is not invoked here. These ports exercise the real Omega graph and SQLite stores only.
 const seatsScenario: PilotScenario = { base: 'a'.repeat(40), binding: 'd'.repeat(64), id: 'count-open-seats', expected: '2' };
 const privateRunnerOutput = 'fixture raw output must not be saved';
+const browserNotApplicable = 'Browser not applicable: this scenario exercises a non-UI seat-count API.';
 
 // The fixed operator assertion exercises the same local API on two trusted
 // implementations; only the target behavior changes. No subprocess, Git, or
@@ -242,6 +243,45 @@ function seatsReceipt(sha: string, countOpen: typeof oldSeats) {
 function seatsObservation(sha: string, implementation: typeof oldSeats) {
   return readPilotScenarioReceipt(seatsReceipt(sha, implementation), seatsScenario, sha);
 }
+
+test('pilot requires the approved harness fingerprint, base and assertion together', () => {
+  requireApprovedScenario(seatsScenario, { ...seatsScenario });
+  requireApprovedScenario(undefined, undefined);
+  for (const changed of [undefined, { ...seatsScenario, binding: '0'.repeat(64) }, { ...seatsScenario, base: 'e'.repeat(40) },
+    { ...seatsScenario, id: 'different-scenario' }, { ...seatsScenario, expected: '4' }]) {
+    assert.throws(() => requireApprovedScenario(changed, seatsScenario), /does not match pilot preflight/);
+  }
+  assert.throws(() => requireApprovedScenario(seatsScenario, undefined), /does not match pilot preflight/);
+});
+
+test('pilot evidence redacts credentials and retains ordinary URLs, headers and malformed diagnostics', () => {
+  assert.equal(pilotEvidenceText('GET HTTP://fixture-user:fixture-pass@api.local:8080/seats failed; see https://api.local:8080/status'),
+    'GET HTTP://[redacted]@api.local:8080/seats failed; see https://api.local:8080/status');
+  assert.equal(pilotEvidenceText('Bearer sample-value; Basic Zml4dHVyZQ==\npassword=sample-value'), 'Bearer [redacted] Basic [redacted] password=[redacted]');
+  assert.equal(pilotEvidenceText('https://malformedhttps://sample:private@api.local'), 'https://malformedhttps://[redacted]@api.local');
+  const malformed = 'seat count mismatch; http://fixture:' + ':value'.repeat(50_000);
+  assert.equal(pilotEvidenceText(malformed), malformed.slice(0, 1500));
+  const repeated = 'http://fixture:unfinished/'.repeat(50_000);
+  assert.equal(pilotEvidenceText(repeated), repeated.slice(0, 1500));
+});
+
+test('rejected candidate feedback admits only a retryable, exact scenario observation', () => {
+  const candidate = 'b'.repeat(40);
+  const regression = seatsObservation(candidate, oldSeats);
+  const verification: PilotVerification = { passed: false, retryable: true, reason: 'Mismatch', evidence: [browserNotApplicable, 'Bearer local-fixture'], regression };
+  assert.deepEqual(pilotRejectionFeedback(verification, seatsScenario, candidate), {
+    reason: 'Mismatch', evidence: [browserNotApplicable, 'Bearer [redacted]'], regression,
+  });
+  for (const invalid of [undefined, { ...regression, sha: seatsScenario.base }, { ...regression, expected: '4' },
+    { ...regression, evidenceRef: '/private/raw.txt' }]) {
+    const wrong: PilotVerification = { ...verification, regression: invalid };
+    assert.throws(() => pilotRejectionFeedback(wrong, seatsScenario, candidate), /scenario evidence/);
+  }
+  const passedRegression = seatsObservation(candidate, fixedSeats);
+  const laterCheckFailed: PilotVerification = { ...verification, regression: passedRegression };
+  assert.deepEqual(pilotRejectionFeedback(laterCheckFailed, seatsScenario, candidate).regression, passedRegression);
+  assert.throws(() => pilotRejectionFeedback({ ...verification, retryable: undefined }, seatsScenario, candidate), /not authorized/);
+});
 
 async function pilotFixture(root?: string, now?: () => number) {
   const selected = { ...signal('selected'), issue: 10 };
@@ -287,8 +327,9 @@ test('pilot limits intake to one issue and passes independent rejection to the n
     assert.equal(a.baseline?.outcome, 'assertion-failed');
     inspected.push(candidate.sha);
     return inspected.length === 1
-      ? { passed: false, retryable: true, reason: 'Fixture assertion failed', evidence: ['reserved seat still counted'], regression: seatsObservation(candidate.sha, oldSeats) }
-      : { passed: true, reason: 'Fixture assertion passed', evidence: ['open seats counted'], regression: seatsObservation(candidate.sha, fixedSeats) };
+      ? { passed: false, retryable: true, reason: 'Fixture assertion failed', evidence: [browserNotApplicable, 'reserved seat still counted'], regression: seatsObservation(candidate.sha, oldSeats) }
+      : { passed: true, reason: 'Fixture assertion passed', evidence: [browserNotApplicable, 'GET https://sample:private@api.local/seats',
+        'x'.repeat(1600), ...Array.from({ length: 30 }, (_, i) => `fixture check ${i}`)], regression: seatsObservation(candidate.sha, fixedSeats) };
   };
   try {
     await f.once();
@@ -315,8 +356,16 @@ test('pilot limits intake to one issue and passes independent rejection to the n
     const rows = f.store.report() as { event: string; detail: string }[];
     const report = JSON.parse(rows.find(row => row.event === 'case.finished')!.detail);
     assert.equal(report.outcome, 'verified');
+    assert.equal(report.proofVersion, pilotVersion);
+    assert.equal(report.sonarQualityGate, 'not-run');
     assert.deepEqual(report.baseline, handover.baseline);
     assert.deepEqual(report.attempts.map((attempt: { regression: ScenarioObservation }) => attempt.regression), [handover.rejected, handover.verified]);
+    assert.deepEqual(report.attempts.map((attempt: { outcome: string }) => attempt.outcome), ['fix-rejected', 'verified']);
+    assert.equal(report.attempts[0].evidence[0], browserNotApplicable);
+    assert.deepEqual(report.attempts[1].evidence.slice(0, 2), [browserNotApplicable, 'GET https://[redacted]@api.local/seats']);
+    assert.equal(report.attempts[1].evidence[2].length, 1500);
+    assert.equal(report.attempts[1].evidence.length, 24);
+    assert.doesNotMatch(JSON.stringify(rows), /sample:private/);
     assert.doesNotMatch(JSON.stringify(rows), new RegExp(privateRunnerOutput));
   } finally { await f.cleanup(); }
 });
@@ -334,11 +383,31 @@ test('pilot stops at three rejected candidates and never publishes', async () =>
 
 test('pilot does not try to correct an infrastructure failure', async () => {
   const { f, id, attempts } = await pilotFixture();
-  f.services.verify = async () => ({ passed: false, reason: 'Worker unavailable', evidence: [] });
+  f.services.verify = async () => ({ passed: false, reason: 'Worker unavailable', evidence: [browserNotApplicable] });
   try {
     await f.once();
     assert.equal(attempts.length, 1);
-    assert.equal(f.store.output<{ outcome: string }>(id(), 'publication')?.outcome, 'infrastructure');
+    const handover = f.store.output<{ status: string; outcome: string; sonarQualityGate: string; attempts: { outcome: string; evidence: string[] }[] }>(id(), 'publication')!;
+    assert.equal(handover.status, 'blocked');
+    assert.equal(handover.outcome, 'infrastructure');
+    assert.equal(handover.sonarQualityGate, 'not-run');
+    assert.equal(handover.attempts[0]?.outcome, 'infrastructure');
+    assert.deepEqual(handover.attempts[0]?.evidence, [browserNotApplicable]);
+  } finally { await f.cleanup(); }
+});
+
+test('pilot refuses correction for a rejection receipt on the wrong candidate', async () => {
+  const { f, id, attempts } = await pilotFixture();
+  f.services.verify = async () => ({ passed: false, retryable: true, reason: 'Wrong revision', evidence: [browserNotApplicable],
+    regression: seatsObservation(seatsScenario.base, oldSeats) });
+  try {
+    await f.once();
+    assert.equal(attempts.length, 1);
+    assert.equal(f.store.output(id(), 'verification-1'), undefined);
+    const handover = f.store.output<{ outcome: string; baseline: ScenarioObservation; attempts: unknown[] }>(id(), 'publication')!;
+    assert.equal(handover.outcome, 'infrastructure');
+    assert.deepEqual(handover.baseline, seatsObservation(seatsScenario.base, oldSeats));
+    assert.deepEqual(handover.attempts, []);
   } finally { await f.cleanup(); }
 });
 
@@ -377,9 +446,12 @@ test('pilot abstains when the independent scenario passes on the base', async ()
   try {
     await f.once();
     assert.equal(attempts.length, 0);
-    const handover = f.store.output<{ outcome: string; baseline: ScenarioObservation }>(id(), 'publication');
+    const handover = f.store.output<{ status: string; proofVersion: string; outcome: string; baseline: ScenarioObservation; attempts: unknown[] }>(id(), 'publication');
+    assert.equal(handover?.status, 'recorded');
+    assert.equal(handover?.proofVersion, pilotVersion);
     assert.equal(handover?.outcome, 'not-admitted');
-    assert.equal(handover?.baseline.outcome, 'passed');
+    assert.deepEqual(handover?.baseline, seatsObservation(seatsScenario.base, fixedSeats));
+    assert.deepEqual(handover?.attempts, []);
   } finally { await f.cleanup(); }
 });
 
@@ -407,7 +479,7 @@ test('pilot cannot verify a candidate with missing or cross-revision scenario ev
   }
 });
 
-test('pilot survives a hard kill in inspection and retains completed stages', { timeout: 40_000 }, async () => {
+for (const restart of ['resume', 'drift'] as const) test(`pilot ${restart === 'resume' ? 'resumes a correction with its rejected proof' : 'blocks a saved correction when the harness fingerprint changes'}`, { timeout: 40_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'nightcrew-pilot-recovery-'));
   const script = fileURLToPath(import.meta.url);
   const workers: ReturnType<typeof spawn>[] = [];
@@ -420,7 +492,7 @@ test('pilot survives a hard kill in inspection and retains completed stages', { 
     const initial = launch('interrupt');
     const exit = once(initial, 'exit');
     const first = await Promise.race([once(initial, 'message'), exit]);
-    assert.equal(first[0], 'inspector-started');
+    assert.equal(first[0], 'correction-started');
     assert.equal(initial.kill('SIGKILL'), true);
     assert.deepEqual(await exit, [null, 'SIGKILL']);
     const stateDir = join(root, 'state');
@@ -430,26 +502,47 @@ test('pilot survives a hard kill in inspection and retains completed stages', { 
       id = String(before.db.prepare('SELECT id FROM cases').get()?.id);
       assert.equal(before.checkpoint(id)?.phase, 'after_superstep');
       assert.ok(before.output(id, 'repair-1'));
-      assert.equal(before.output(id, 'verification-1'), undefined);
+      const rejected = before.output<PilotVerification>(id, 'verification-1');
+      assert.equal(rejected?.retryable, true);
+      assert.deepEqual(rejected?.regression, seatsObservation('b'.repeat(39) + '1', oldSeats));
+      assert.equal(before.output(id, 'repair-2'), undefined);
       // The killed process cannot renew: move the test case lease past expiry without waiting two minutes.
       before.db.prepare('UPDATE ownership SET expires=0').run();
     } finally { before.close(); }
-    const resumed = launch('resume');
+    const resumed = launch(restart);
     assert.deepEqual(await once(resumed, 'exit'), [0, null]);
     const after = new Store(stateDir);
     try {
       assert.equal(after.state(id)?.status, 'done');
-      assert.equal(after.output<{ passed: boolean }>(id, 'verification-1')?.passed, true);
-      assert.equal(after.checkpoint(id)?.phase, 'finished');
       const runs = await readdir(join(stateDir, 'runs'));
       assert.equal(runs.length, 2);
       const entries = (await Promise.all(runs.map(file => readFile(join(stateDir, 'runs', file), 'utf8')))).join('');
-      assert.match(entries, /"event":"pilot.recovery"/);
-      assert.equal((entries.match(/"event":"workflow.step.started"[^\n]+"node":"engineer-1"/g) ?? []).length, 1);
-      const rows = entries.trim().split('\n').map(line => JSON.parse(line));
-      const finished = rows.find(row => row.event === 'case.finished').detail;
-      assert.deepEqual(finished.baseline, seatsObservation(seatsScenario.base, oldSeats));
-      assert.deepEqual(finished.attempts[0].regression, seatsObservation(finished.attempts[0].candidate, fixedSeats));
+      const rows = after.report() as { event: string; detail: string }[];
+      const finished = JSON.parse(rows.find(row => row.event === 'case.finished')!.detail);
+      assert.equal(finished.proofVersion, pilotVersion);
+      assert.equal(finished.sonarQualityGate, 'not-run');
+      if (restart === 'resume') {
+        assert.equal(after.output<PilotVerification>(id, 'verification-2')?.passed, true);
+        assert.equal(after.checkpoint(id)?.phase, 'finished');
+        assert.match(entries, /"event":"pilot.recovery"/);
+        assert.equal((entries.match(/"event":"workflow.step.started"[^\n]+"node":"engineer-1"/g) ?? []).length, 1);
+        assert.equal((entries.match(/"event":"workflow.step.started"[^\n]+"node":"inspector-1"/g) ?? []).length, 1);
+        assert.equal(finished.outcome, 'verified');
+        assert.deepEqual(finished.baseline, seatsObservation(seatsScenario.base, oldSeats));
+        assert.deepEqual(finished.attempts.map((attempt: { outcome: string }) => attempt.outcome), ['fix-rejected', 'verified']);
+        assert.deepEqual(finished.attempts[0].regression, seatsObservation(finished.attempts[0].candidate, oldSeats));
+        assert.deepEqual(finished.attempts[1].regression, seatsObservation(finished.attempts[1].candidate, fixedSeats));
+        assert.equal(finished.attempts[0].evidence[0], browserNotApplicable);
+        assert.equal(finished.attempts[1].evidence[0], browserNotApplicable);
+      } else {
+        assert.doesNotMatch(entries, /"event":"pilot.recovery"/);
+        assert.equal((entries.match(/"event":"workflow.step.started"[^\n]+"node":"engineer-2"/g) ?? []).length, 1);
+        assert.equal(after.output(id, 'repair-2'), undefined);
+        assert.equal(after.output(id, 'verification-2'), undefined);
+        assert.equal(finished.outcome, 'infrastructure');
+        assert.equal(finished.baseline, undefined);
+        assert.deepEqual(finished.attempts, []);
+      }
       assert.doesNotMatch(entries, new RegExp(privateRunnerOutput));
     } finally { after.close(); }
   } finally {
@@ -463,23 +556,43 @@ test('pilot survives a hard kill in inspection and retains completed stages', { 
 
 if (workerMode) {
   const [, , , root, phase] = process.argv;
-  if (!root || (phase !== 'interrupt' && phase !== 'resume')) throw new Error('Invalid pilot test worker invocation');
-  const { f } = await pilotFixture(root, phase === 'resume' ? () => Date.now() + 180_000 : Date.now);
-  if (phase === 'resume') {
-    const forbidden = () => assert.fail('Completed pilot stage ran again');
+  if (!root || (phase !== 'interrupt' && phase !== 'resume' && phase !== 'drift')) throw new Error('Invalid pilot test worker invocation');
+  const { f } = await pilotFixture(root, phase === 'interrupt' ? Date.now : () => Date.now() + 180_000);
+  const forbidden = () => assert.fail('Completed or unapproved pilot stage ran again');
+  if (phase !== 'interrupt') {
     f.services.history = forbidden;
     f.services.assess = forbidden;
-    f.services.repair = forbidden;
   }
-  f.services.verify = async (_config, _repo, _signal, a, candidate, approved) => {
-    assert.deepEqual(approved, seatsScenario);
-    assert.deepEqual(a.baseline, seatsObservation(seatsScenario.base, oldSeats));
-    assert.equal(candidate.sha, 'b'.repeat(39) + '1');
+  const repair = f.services.repair;
+  f.services.repair = async (...args) => {
+    if (phase === 'drift') return forbidden();
+    const attempt = args[6];
+    assert.ok(attempt);
+    if (attempt.number === 1) {
+      assert.equal(phase, 'interrupt');
+      return repair(...args);
+    }
+    assert.equal(attempt.number, 2);
+    const previous = attempt.previous!;
+    assert.equal(previous.candidate.sha, 'b'.repeat(39) + '1');
+    const feedback = pilotRejectionFeedback(previous.verification, seatsScenario, previous.candidate.sha);
+    assert.deepEqual(feedback.regression, seatsObservation(previous.candidate.sha, oldSeats));
+    assert.deepEqual(feedback.evidence, [browserNotApplicable, 'Bearer [redacted]']);
     if (phase === 'interrupt') {
-      process.send?.('inspector-started');
+      process.send?.('correction-started');
+      // Hold the fixture before candidate creation, after the rejected proof is durable.
       await new Promise<void>(() => { process.on('message', () => {}); });
     }
-    return { passed: true, reason: 'Fixture API passes after restart', evidence: ['open seats counted'],
+    return repair(...args);
+  };
+  if (phase === 'drift') f.services.preflightPilot = async () => ({ ...seatsScenario, binding: 'f'.repeat(64) });
+  f.services.verify = async (_config, _repo, _signal, a, candidate, approved) => {
+    if (phase === 'drift') return forbidden();
+    assert.deepEqual(approved, seatsScenario);
+    assert.deepEqual(a.baseline, seatsObservation(seatsScenario.base, oldSeats));
+    assert.equal(candidate.sha, 'b'.repeat(39) + (phase === 'interrupt' ? '1' : '2'));
+    return phase === 'interrupt' ? { passed: false, retryable: true, reason: 'Fixture mismatch', evidence: [browserNotApplicable, 'Bearer fixture-only'],
+      regression: seatsObservation(candidate.sha, oldSeats) } : { passed: true, reason: 'Fixture API passes after restart', evidence: [browserNotApplicable, 'open seats counted'],
       regression: seatsObservation(candidate.sha, fixedSeats) };
   };
   try { await f.once(); } finally { f.close(); }

@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { parseWorkerTreeEntry } from '../src/broker.ts';
 import { buildEdits, dispatchWorker, hashText, inspectIsolation, terminalResult, vortexEvidence, workerRequest,
   type Binding, type Contents, type Launch, type WorkerRequest } from '../src/repair-worker-linux.ts';
 
@@ -58,9 +59,19 @@ test('Vortex evidence rejects replay, wrong project/base and apparent passes wit
   }
 });
 
-test('effective isolation inspection rejects extra binds, network, privilege and changed image', () => {
+test('bounded Git tree parsing accepts ordinary names and rejects NUL or unsupported entries', () => {
+  const oid = 'd'.repeat(40), header = `100644 blob ${oid}\t`;
+  for (const path of ['src/seats.ts', 'src/with\tspace\nand-😀.ts']) {
+    assert.deepEqual(parseWorkerTreeEntry(header + path), { path, mode: '100644', oid });
+  }
+  for (const line of [header, header + 'src/null\0.ts', header + 'a'.repeat(128 * 1024), `120000 blob ${oid}\tsrc/link.ts`]) {
+    assert.throws(() => parseWorkerTreeEntry(line), /unsupported entries/);
+  }
+});
+
+test('effective isolation inspection rejects extra binds, network, privilege, wrong UID and changed image', () => {
   const name = 'nc-repair-1', image = 'sha256:' + 'a'.repeat(64), socket = '/private/repair/socket';
-  const info = { Name: name, Id: container, Image: image, Config: { Labels: { 'io.nightcrew.worker': 'repair-v1' } },
+  const info = { Name: name, Id: container, Image: image, Config: { User: '0:0', Labels: { 'io.nightcrew.worker': 'repair-v1' } },
     HostConfig: { NetworkMode: 'none', Privileged: false, ReadonlyRootfs: true, PidMode: 'private', IpcMode: 'private', UTSMode: 'private',
       PidsLimit: 64, Memory: 536870912, SecurityOpt: ['no-new-privileges'] },
     Mounts: [{ Type: 'bind', Source: socket, Destination: '/broker', RW: false }] };
@@ -70,6 +81,7 @@ test('effective isolation inspection rejects extra binds, network, privilege and
     assert.throws(() => inspect({ ...info, HostConfig: { ...info.HostConfig, ...change } }));
   }
   assert.throws(() => inspect({ ...info, Image: 'latest' }));
+  assert.throws(() => inspect({ ...info, Config: { ...info.Config, User: '1000:1000' } }));
   assert.throws(() => inspect({ ...info, Mounts: [...info.Mounts, { Type: 'bind', Source: '/home/operator', Destination: '/home' }] }));
 });
 

@@ -51,12 +51,49 @@ export function admittedBaseline(value: PilotAssessment, scenario: PilotScenario
   return base;
 }
 
+function redactUrlCredentials(value: string): string {
+  const chunks: string[] = [];
+  let authority = -1, colon = -1, copied = 0;
+  // Each character is visited once. A nested scheme's slash ends the outer
+  // authority, so a new scheme can replace the pending one without rescanning.
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (char === 'h' || char === 'H') {
+      const prefix = value.slice(i, i + 8).toLowerCase();
+      const length = prefix === 'https://' ? 8 : prefix.startsWith('http://') ? 7 : 0;
+      if (length) { authority = i + length; colon = -1; i = authority - 1; continue; }
+    }
+    if (authority < 0) continue;
+    if (char === '@') {
+      if (colon > authority && colon < i - 1) {
+        chunks.push(value.slice(copied, authority), '[redacted]@');
+        copied = i + 1;
+      }
+      authority = -1;
+    } else if (char === '/' || /\s/.test(char)) authority = -1;
+    else if (char === ':' && i > authority && colon < 0) colon = i;
+  }
+  if (!chunks.length) return value;
+  chunks.push(value.slice(copied));
+  return chunks.join('');
+}
+
 export function pilotEvidenceText(value: string): string {
-  return value.replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]')
-    .replace(/\b(?:Bearer|Basic)\s+\S+/gi, '[redacted]')
+  return redactUrlCredentials(value)
+    .replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]')
+    .replace(/\b(Bearer|Basic)\s+\S+/gi, '$1 [redacted]')
     .replace(/((?:token|password|secret|authorization|api[-_]?key|credential)\s*[=:]\s*)[^\s,;]+/gi, '$1[redacted]')
-    .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/g, 'https://[redacted]@')
     .replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 1500);
+}
+
+export function pilotVerificationEvidence(values: string[]): string[] {
+  return values.slice(0, 24).map(pilotEvidenceText);
+}
+
+export function pilotRejectionFeedback(verification: Verification, spec: PilotScenario, candidate: string) {
+  if (verification.passed !== false || verification.retryable !== true) throw new Error('Correction not authorized by the inspector');
+  return { reason: pilotEvidenceText(verification.reason), evidence: pilotVerificationEvidence(verification.evidence),
+    regression: observation((verification as PilotVerification).regression, spec, candidate) };
 }
 
 /** Separate graph identity and queue lane so an existing case checkpoint is never replayed with a new graph. */

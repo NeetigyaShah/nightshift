@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { discover, history } from './discovery.ts';
 import { assess, preflightPilot, repair, verify } from './repair.ts';
-import { admittedBaseline, observation, pilotEvidenceText, pilotScenario, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
+import { admittedBaseline, observation, pilotEvidenceText, pilotScenario, pilotVerificationEvidence, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
 import { publish } from './publisher.ts';
 import { Store } from './store.ts';
 import { runIssueTriage, type TriagePorts } from './issue-triage-runtime.ts';
@@ -222,29 +222,44 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     };
     const validatePilotVerification = (value: PilotVerification, candidate: Repair): PilotVerification => {
       if (!value || typeof value.passed !== 'boolean' || typeof value.reason !== 'string' || !Array.isArray(value.evidence) ||
-          (value.retryable !== undefined && value.retryable !== true)) throw new Error('Invalid pilot verification');
+          value.evidence.some(entry => typeof entry !== 'string') || (value.retryable !== undefined && value.retryable !== true)) throw new Error('Invalid pilot verification');
       const regression = value.regression === undefined ? undefined : observation(value.regression, approved!, candidate.sha);
       if ((value.passed && (!value.evidence.length || value.retryable || regression?.outcome !== 'passed')) ||
           (value.retryable && (!value.evidence.length || !regression))) throw new Error('Pilot verification lacks exact candidate evidence');
       return { passed: value.passed, retryable: value.retryable, reason: pilotEvidenceText(value.reason),
-        evidence: value.evidence.map(pilotEvidenceText), regression };
+        evidence: pilotVerificationEvidence(value.evidence), regression };
     };
-    const pilotHandover = () => {
-      const a = validatePilotAssessment(store.output<PilotAssessment>(id, 'assessment')!);
-      const attempts = repairRounds.flatMap(attempt => {
-        const value = store.output<PilotVerification>(id, `verification-${attempt}`);
-        if (!value) return [];
-        const candidate = validatePilotCandidate(store.output<Repair>(id, `repair-${attempt}`)!);
-        const verdict = validatePilotVerification(value, candidate);
-        return [{ attempt, candidate: candidate.sha, vortex: candidate.vortex, regression: verdict.regression,
-          outcome: verdict.passed ? 'verified' : verdict.retryable ? 'fix-rejected' : 'infrastructure', reason: verdict.reason }];
-      });
+    let pilotContractBound = false;
+    const pilotHandover = (failure?: string) => {
+      let a: PilotAssessment | undefined;
+      if (pilotContractBound) {
+        try {
+          const saved = store.output<PilotAssessment>(id, 'assessment');
+          if (saved) a = validatePilotAssessment(saved);
+        } catch (error) { if (!failure) throw error; }
+      }
+      if (!a && !failure) throw new Error('Pilot assessment missing from handover');
+      const attempts = [];
+      if (a?.disposition === 'repair') for (const attempt of repairRounds) {
+        try {
+          const value = store.output<PilotVerification>(id, `verification-${attempt}`);
+          if (!value) break;
+          const candidate = validatePilotCandidate(store.output<Repair>(id, `repair-${attempt}`)!);
+          const verdict = validatePilotVerification(value, candidate);
+          attempts.push({ attempt, candidate: candidate.sha, vortex: candidate.vortex, regression: verdict.regression,
+            outcome: verdict.passed ? 'verified' : verdict.retryable ? 'fix-rejected' : 'infrastructure',
+            reason: verdict.reason, evidence: verdict.evidence });
+        } catch (error) {
+          if (!failure) throw error;
+          break; // Do not report invalid receipts as evidence.
+        }
+      }
       const last = attempts.at(-1);
-      if (a.disposition === 'repair' && !last) throw new Error('Admitted pilot lacks an independent inspection');
-      const outcome = last?.outcome ?? (a.infrastructure ? 'infrastructure' : 'not-admitted');
+      if (!failure && a?.disposition === 'repair' && !last) throw new Error('Admitted pilot lacks an independent inspection');
+      const outcome = failure ? 'infrastructure' : last?.outcome ?? (a?.infrastructure ? 'infrastructure' : 'not-admitted');
       const status = outcome === 'verified' || outcome === 'not-admitted' ? 'recorded' : 'blocked';
-      return { status, outcome, proofVersion: pilotVersion, base: approved!.base, baseline: a.baseline, attempts,
-        sonarQualityGate: 'not-run', reason: outcome === 'verified' ? 'Candidate independently verified; publishing disabled' : last?.reason ?? a.reason };
+      return { status, outcome, proofVersion: pilotVersion, base: approved!.base, baseline: a?.baseline, attempts,
+        sonarQualityGate: 'not-run', reason: failure ?? (outcome === 'verified' ? 'Candidate independently verified; publishing disabled' : last?.reason ?? a?.reason) };
     };
     const pilotStages: typeof stages = {
       detective: async () => {
@@ -316,6 +331,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         } else if (JSON.stringify(saved) !== JSON.stringify(contract)) {
           throw new Error('Pilot checkpoint uses a different proof version or operator scenario');
         }
+        pilotContractBound = true;
         if (checkpoint) store.log('pilot.recovery', { phase: checkpoint.phase, superstep: checkpoint.superstep }, id);
       }
       const input = { caseId: id };
@@ -324,12 +340,18 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         : await runner.run(workflow, { input });
       if (pilot) {
         const disposition = store.output(id, 'publication');
-        if ((result && result.status !== 'succeeded') || JSON.stringify(disposition) !== JSON.stringify(pilotHandover())) {
-          throw new Error('Pilot did not complete with a validated local handover');
-        }
+        const handover = pilotHandover();
+        if (result && result.status !== 'succeeded') throw new Error('Pilot did not complete with a validated local handover');
         assertOwned();
+        if (JSON.stringify(disposition) !== JSON.stringify(handover)) {
+          // Earlier v2 output omitted attempt evidence. Only upgrade it from
+          // the same validated receipts when the rest of the handover agrees.
+          const earlierV2 = { ...handover, attempts: handover.attempts.map(({ evidence: _evidence, ...attempt }) => attempt) };
+          if (JSON.stringify(disposition) !== JSON.stringify(earlierV2)) throw new Error('Pilot handover disagrees with its validated proof');
+          store.save(id, 'publication', handover);
+        }
         store.settle(id, false, 60_000, generation);
-        store.log('case.finished', disposition, id);
+        store.log('case.finished', handover, id);
         return;
       }
       const settled = store.state(id);
@@ -339,8 +361,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
       try {
         assertOwned();
         if (pilot) {
-          const disposition = { status: 'blocked', outcome: 'infrastructure', proofVersion: pilotVersion,
-            reason: 'Pilot workflow or evidence validation failed; review its checkpoint and worker capability' };
+          const disposition = pilotHandover('Pilot workflow or evidence validation failed; review its checkpoint and worker capability');
           store.save(id, 'publication', disposition);
           store.settle(id, false, 60_000, generation);
           store.log('case.finished', disposition, id);

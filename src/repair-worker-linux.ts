@@ -212,15 +212,21 @@ export async function reconcileAttempt(journal: ReturnType<typeof attemptJournal
 const imageEntry = `
 import { spawn } from 'node:child_process';
 import { createConnection, createServer } from 'node:net';
-import { copyFile, mkdir, readFile, readdir } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, copyFile, mkdir, readFile, readdir, stat, statfs } from 'node:fs/promises';
 const proc = await readFile('/proc/self/status', 'utf8');
 const read = async path => (await readFile(path, 'utf8')).trim();
 const interfaces = await readdir('/sys/class/net');
+const [containerUid, hostUid] = (await read('/proc/self/uid_map')).split(/\\s+/);
+const tmp = await stat('/tmp');
 if (!/^NoNewPrivs:\\s*1$/m.test(proc) || !/^Seccomp:\\s*2$/m.test(proc) || !/^CapEff:\\s*0+$/m.test(proc) ||
-    interfaces.length !== 1 || interfaces[0] !== 'lo' || (await read('/proc/self/uid_map')).split(/\\s+/)[1] === '0' ||
+    interfaces.length !== 1 || interfaces[0] !== 'lo' || process.getuid() !== 0 || process.geteuid() !== 0 ||
+    containerUid !== '0' || !/^[1-9][0-9]*$/.test(hostUid) || !tmp.isDirectory() || tmp.uid !== process.geteuid() ||
+    (tmp.mode & 0o7777) !== 0o700 || (await statfs('/tmp')).type !== 0x01021994 ||
     await read('/sys/fs/cgroup/pids.max') !== '64' || await read('/sys/fs/cgroup/memory.max') !== '536870912' ||
     await read('/sys/fs/cgroup/cpu.max') !== '100000 100000') process.exit(1);
-await mkdir('/tmp/work');
+await access('/tmp', constants.R_OK | constants.W_OK | constants.X_OK);
+await mkdir('/tmp/work', { mode: 0o700 });
 await mkdir('/tmp/home/.tirion/config', { recursive: true, mode: 0o700 });
 await copyFile('/opt/repair/user-settings.toml', '/tmp/home/.tirion/config/user-settings.toml');
 const bridge = createServer(client => {
@@ -249,7 +255,7 @@ export function inspectIsolation(value: unknown, name: string, id: string, image
   const i = obj(value);
   sameContainer(i, name, id);
   const c = obj(i.HostConfig);
-  if ((i.Image !== imageId && i.Image !== imageId.slice(7)) || c.NetworkMode !== 'none' || c.Privileged !== false || c.ReadonlyRootfs !== true ||
+  if ((i.Image !== imageId && i.Image !== imageId.slice(7)) || obj(i.Config).User !== '0:0' || c.NetworkMode !== 'none' || c.Privileged !== false || c.ReadonlyRootfs !== true ||
       c.PidMode !== 'private' || c.IpcMode !== 'private' || c.UTSMode !== 'private' || c.PidsLimit !== 64 || c.Memory !== 536870912 ||
       !Array.isArray(c.SecurityOpt) || !c.SecurityOpt.some(x => x === 'no-new-privileges' || x === 'no-new-privileges:true') ||
       !Array.isArray(i.Mounts)) throw Error('Effective container isolation invalid');
@@ -311,7 +317,7 @@ async function createRuntime(raw: Obj, command: Command) {
         '--userns=private', '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private', '--user=0:0',
         '--pids-limit=64', '--memory=512m', '--memory-swap=512m', '--cpu-period=100000', '--cpu-quota=100000', '--shm-size=16m',
         '--timeout=110', '--log-driver=none', '--http-proxy=false', '--unsetenv-all', '--no-hosts', '--image-volume=ignore',
-        '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=48m,mode=1777', '--hooks-dir=' + hooks,
+        '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=48m,mode=0700,uid=0,gid=0', '--hooks-dir=' + hooks,
         '-v', `${bind}:/broker:ro,Z`, '--entrypoint=/usr/local/bin/node', image,
         '--input-type=module', '-e', imageEntry, '--', '--mode', role === 'build' ? 'build' : 'ask', '--cd', '/tmp/work',
         '--prompt', '-', '--format', 'result-json', '--output-schema', JSON.stringify(schema), '--output-schema-retries', '0',

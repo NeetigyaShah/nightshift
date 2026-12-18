@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, realpath, lstat, rm, rename } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import type { Config, RepoConfig, Signal, History, Repair, Command, RepairAttempt } from './types.ts';
-import { admittedBaseline, observation, pilotEvidenceText, pilotScenario, type PilotAssessment, type PilotScenario, type PilotVerification, type ScenarioObservation } from './pilot.ts';
+import { admittedBaseline, observation, pilotEvidenceText, pilotRejectionFeedback, pilotScenario, type PilotAssessment, type PilotScenario, type PilotVerification, type ScenarioObservation } from './pilot.ts';
 import type { Assessment } from './types.ts';
 
 /* Deployment boundary: stateDir/repair-policy.json is operator-owned, never supplied
@@ -272,13 +272,9 @@ export function readPilotScenarioReceipt(value: unknown, spec: PilotScenario, sh
 
 async function checkPilotScenario(config: Config, repo: RepoConfig, p: Policy, r: Policy['repos'][string],
     root: string, sha: string, spec: PilotScenario): Promise<ScenarioObservation> {
-  const assertBinding = async () => {
-    const current = await policy(config, repo);
-    if (!same(spec, await bindPilotScenario(config, repo, current.p, current.r))) throw new Error('Operator scenario changed');
-  };
-  await assertBinding();
+  await assertPilotBinding(config, repo, spec);
   const receipt = await check(p, root, r.regression, sha);
-  await assertBinding();
+  await assertPilotBinding(config, repo, spec);
   await assertCleanRevision(root, sha);
   return readPilotScenarioReceipt(receipt, spec, sha);
 }
@@ -311,8 +307,19 @@ async function loadProof(config: Config, repo: RepoConfig, signal: Signal, histo
   if (proof.key !== key || !SHA.test(proof.base) || !proof.evidence.length) throw new Error('Missing reproducible baseline proof');
   return proof;
 }
-function requireApprovedScenario(actual: PilotScenario | undefined, approved: PilotScenario | undefined): void {
-  if (!same(actual, approved)) throw new Error('Operator scenario does not match pilot preflight');
+class PilotApprovalChanged extends Error {}
+
+export function requireApprovedScenario(actual: PilotScenario | undefined, approved: PilotScenario | undefined): void {
+  if (!same(actual, approved)) throw new PilotApprovalChanged('Operator scenario does not match pilot preflight');
+}
+
+async function assertPilotBinding(config: Config, repo: RepoConfig, approved: PilotScenario) {
+  try {
+    const current = await policy(config, repo);
+    requireApprovedScenario(await bindPilotScenario(config, repo, current.p, current.r), approved);
+  } catch (cause) {
+    throw new PilotApprovalChanged('Could not revalidate the approved pilot scenario', { cause });
+  }
 }
 
 export async function assess(config: Config, repo: RepoConfig, signal: Signal, history: History, approved?: PilotScenario): Promise<PilotAssessment> {
@@ -328,6 +335,7 @@ export async function assess(config: Config, repo: RepoConfig, signal: Signal, h
     const { p, r } = await policy(config, repo);
     if (signal.repo !== repo.slug || (repo.enabled && !repo.enabled.includes(signal.kind))) throw new Error('Signal not authorized');
     const spec = config.pilot ? await bindPilotScenario(config, repo, p, r) : undefined;
+    if (config.pilot) requireApprovedScenario(spec, approved);
     if (signal.kind === 'pull-request' && !repo.allowPrRepairs) throw new Error('PR repairs disabled');
     // Unsupported feed classes need their own validity protocol, not a guessed fix.
     if (signal.kind === 'config' || !signal.evidence.length || signal.data?.evidenceWithdrawn === true || signal.data?.withdrawn === true) throw new Error('Missing or withdrawn evidence; configuration is read-only');
@@ -335,9 +343,12 @@ export async function assess(config: Config, repo: RepoConfig, signal: Signal, h
     const root = await store(config, repo);
     const baseline = join(root, 'baseline-' + randomUUID());
     temporary.push(baseline);
+    if (spec) await assertPilotBinding(config, repo, spec);
     await snapshot(p, repo, r.base, baseline);
+    if (spec) await assertPilotBinding(config, repo, spec);
     const verdict = await ask(p, config, baseline, { signal, history, consent: r.consent, scope: r.paths, base: r.base,
       ...(config.pilot ? { pilotScope: 'Ordinary functional regressions only. Security exploit, intrusion, and attack reproduction requests are report-only.' } : {}) }, repo.sonarProject);
+    if (spec) await assertPilotBinding(config, repo, spec);
     evidence.push(...verdict.evidence.map(safe));
     if (verdict.disposition === 'duplicate') {
       const canonical = history.related.find(h => h.type === 'issue' && h.number === verdict.canonicalIssue);
@@ -379,6 +390,7 @@ export async function assess(config: Config, repo: RepoConfig, signal: Signal, h
       await git(baseline, ['merge-base', '--is-ancestor', r.historicalGood, r.base]);
       const historical = join(root, 'historical-' + randomUUID());
       temporary.push(historical);
+      if (spec) await assertPilotBinding(config, repo, spec);
       await snapshot(p, repo, r.historicalGood, historical);
       if (spec) {
         const green = await checkPilotScenario(config, repo, p, r, historical, r.historicalGood, spec);
@@ -399,12 +411,15 @@ export async function assess(config: Config, repo: RepoConfig, signal: Signal, h
     const key = proofKey(repo, signal, history, spec ? { policy: r, binding: spec.binding } : r);
     const proof: Proof = { key, base: r.base, scope: r.paths, evidence, regression: r.regression, scenario: redScenario,
       ...(baseObservation ? { baseline: baseObservation } : {}) };
+    if (spec) await assertPilotBinding(config, repo, spec);
     await writeFile(join(root, key + '.json'), JSON.stringify(proof), { mode: 0o600 });
     return { disposition: 'repair', reason: safe(verdict.reason), rootCause: safe(verdict.rootCause), acceptance, allowedPaths: r.paths,
       evidence: [...evidence, 'proof:' + key], ...(baseObservation ? { baseline: baseObservation } : {}) };
-  } catch {
-    return { disposition: 'report-only', reason: 'Assessment could not validate the pinned baseline or worker capability', allowedPaths: [], evidence,
-      ...(config.pilot ? { infrastructure: true as const } : {}), ...(baseObservation ? { baseline: baseObservation } : {}) };
+  } catch (error) {
+    const drift = error instanceof PilotApprovalChanged;
+    return { disposition: 'report-only', reason: 'Assessment could not validate the pinned baseline or worker capability', allowedPaths: [],
+      evidence: drift ? [] : evidence, ...(config.pilot ? { infrastructure: true as const } : {}),
+      ...(baseObservation && !drift ? { baseline: baseObservation } : {}) };
   } finally { await cleanupProofs(temporary); }
 }
 
@@ -450,6 +465,7 @@ export async function repair(config: Config, repo: RepoConfig, signal: Signal, h
   const root = await store(config, repo);
   if (config.pilot && (!attempt || ![1, 2, 3].includes(attempt.number) || (attempt.number > 1) !== !!attempt.previous)) throw new Error('Invalid pilot attempt');
   if (!config.pilot && attempt) throw new Error('Unexpected pilot attempt');
+  const rejected = spec && attempt?.previous && pilotRejectionFeedback(attempt.previous.verification, spec, attempt.previous.candidate.sha);
   const attemptId = attempt ? `${caseId}-r${attempt.number}` : caseId;
   const worktree = join(root, 'case-' + attemptId);
   const lock = join(root, 'case-' + attemptId + '.lock');
@@ -478,6 +494,7 @@ export async function repair(config: Config, repo: RepoConfig, signal: Signal, h
     if (prior) {
       if (prior.key !== proof.key || prior.worktree !== worktree) throw new Error('Ambiguous resumed case');
       if (prior.phase === 'started') {
+        if (spec) await assertPilotBinding(config, repo, spec);
         const receipt = await broker(p, root, selection ? { role: 'reconcile', journal, worktree, key: proof.key, ...selection } :
           { role: 'reconcile', journal, worktree, key: proof.key, stopOrphans: true });
         const state = object(receipt.result);
@@ -497,23 +514,26 @@ export async function repair(config: Config, repo: RepoConfig, signal: Signal, h
       if ((await git(worktree, ['rev-parse', 'HEAD'])).trim() !== sha || (await git(worktree, ['status', '--porcelain=v1', '--untracked-files=all'])).trim()) throw new Error('Resumed candidate changed');
       await changed(worktree, r.base, sha, r.paths);
       const analysis = await bindVortex(prior.vortex, sha);
+      if (spec) await assertPilotBinding(config, repo, spec);
       return { base: r.base, sha, worktree, ...(analysis ? { vortex: analysis } : {}) };
       }
     }
-    if (!prior) {
-      await writeFile(checkpoint, JSON.stringify({ phase: 'started', key: proof.key, worktree }), { flag: 'wx', mode: 0o600 });
-      await snapshot(p, repo, r.base, worktree);
-    }
     let feedback;
     if (attempt?.previous) {
-      const { candidate, verification } = attempt.previous;
+      const { candidate } = attempt.previous;
       const expectedPath = join(root, `case-${caseId}-r${attempt.number - 1}`);
-      if (verification.passed || verification.retryable !== true || candidate.base !== r.base || candidate.worktree !== expectedPath ||
+      if (!rejected || candidate.base !== r.base || candidate.worktree !== expectedPath ||
           await realpath(expectedPath) !== expectedPath || (await git(expectedPath, ['rev-parse', 'HEAD'])).trim() !== candidate.sha ||
           (await git(expectedPath, ['status', '--porcelain=v1', '--untracked-files=all'])).trim()) throw new Error('Rejected candidate does not match its receipt');
       await changed(expectedPath, candidate.base, candidate.sha, r.paths);
-      feedback = { reason: verification.reason, evidence: verification.evidence, rejectedDiff: await git(expectedPath, ['diff', candidate.base, candidate.sha, '--']) };
+      feedback = { ...rejected, rejectedDiff: await git(expectedPath, ['diff', candidate.base, candidate.sha, '--']) };
     }
+    if (!prior) {
+      if (spec) await assertPilotBinding(config, repo, spec);
+      await writeFile(checkpoint, JSON.stringify({ phase: 'started', key: proof.key, worktree }), { flag: 'wx', mode: 0o600 });
+      await snapshot(p, repo, r.base, worktree);
+    }
+    if (spec) await assertPilotBinding(config, repo, spec);
     const data = { signal, history, consent: r.consent, assessment, proof, feedback };
     let outcome: Record<string, unknown>;
     if (completed) outcome = object(completed);
@@ -528,6 +548,7 @@ export async function repair(config: Config, repo: RepoConfig, signal: Signal, h
       outcome = object(fixed.result);
     }
     if (object(outcome.outcome).status !== 'completed' || outcome.exit_classification !== 'success') throw new Error('Tirion repair incomplete; reconcile recorded attempt before retry');
+    if (spec) await assertPilotBinding(config, repo, spec);
     const expectedPatch = config.pilot ? vortexResult(outcome.vortex) : undefined;
     const head = (await git(worktree, ['rev-parse', 'HEAD'])).trim();
     const saveCandidate = async (sha: string): Promise<Repair> => {
@@ -566,11 +587,12 @@ export async function verify(config: Config, repo: RepoConfig, signal: Signal, a
   const evidence: string[] = [];
   const temporary: string[] = [];
   let regression: ScenarioObservation | undefined;
+  let spec: PilotScenario | undefined;
   let fresh: string | undefined;
   const safe = config.pilot ? pilotEvidenceText : (value: string) => value;
   try {
     const { p, r } = await policy(config, repo);
-    const spec = config.pilot ? await bindPilotScenario(config, repo, p, r) : undefined;
+    spec = config.pilot ? await bindPilotScenario(config, repo, p, r) : undefined;
     requireApprovedScenario(spec, approved);
     const root = await store(config, repo);
     if (assessment.disposition !== 'repair' || !same(assessment.allowedPaths, r.paths) || candidate.base !== r.base || !SHA.test(candidate.sha)) throw new Error('Candidate not admitted');
@@ -584,8 +606,14 @@ export async function verify(config: Config, repo: RepoConfig, signal: Signal, a
         (spec && (!same(admittedBaseline(assessment, spec), proof.baseline) || signal.kind !== 'issue' || signal.issue !== config.pilot?.issue))) throw new Error('Baseline proof no longer applies');
     await assertCleanRevision(candidate.worktree, candidate.sha);
     const files = await changed(candidate.worktree, candidate.base, candidate.sha, r.paths);
+    const ui = files.some(f => r.uiPaths.some(path => inScope(f, [path])));
+    const nonUi = () => safe('Browser not applicable: ' + (r.nonUiReason ?? 'Changed paths do not intersect operator-declared UI/shared paths.'));
     fresh = join(root, 'verify-' + randomUUID());
     temporary.push(fresh);
+    if (spec) {
+      await assertPilotBinding(config, repo, spec);
+      if (!ui) evidence.push(nonUi());
+    }
     await snapshot(p, { ...repo, path: candidate.worktree }, candidate.sha, fresh);
     if (spec) {
       const vortex = candidate.vortex;
@@ -604,15 +632,15 @@ export async function verify(config: Config, repo: RepoConfig, signal: Signal, a
       const result = await check(p, fresh, cmd, candidate.sha);
       evidence.push(safe(requireCheck(result, candidate.sha, 'Independent check failed')));
     }
-    const ui = files.some(f => r.uiPaths.some(path => inScope(f, [path])));
     if (ui) {
       if (!r.browser || !r.routes.length) throw new Error('Affected UI/shared paths lack browser coverage');
       for (const route of r.routes) {
         const result = await check(p, fresh, r.browser, candidate.sha, route);
         evidence.push(safe(requireCheck(result, candidate.sha, 'Browser verification failed', route)));
       }
-    } else evidence.push(safe('Browser not applicable: ' + (r.nonUiReason ?? 'Changed paths do not intersect operator-declared UI/shared paths.')));
+    } else if (!spec) evidence.push(nonUi());
     const diff = await git(fresh, ['diff', candidate.base, candidate.sha, '--']);
+    if (spec) await assertPilotBinding(config, repo, spec);
     const review = await ask(p, config, fresh, { purpose: 'independent final review', signal, assessment, base: candidate.base, sha: candidate.sha, files, diff, evidence }, repo.sonarProject);
     if (review.approved === false) {
       evidence.push(safe(review.reason), ...review.evidence.map(safe));
@@ -622,18 +650,23 @@ export async function verify(config: Config, repo: RepoConfig, signal: Signal, a
     evidence.push(...review.evidence.map(safe), 'Exact candidate ' + candidate.sha + '; local proof only, publication and production disabled.');
     await assertCleanRevision(fresh, candidate.sha);
     await assertCleanRevision(candidate.worktree, candidate.sha);
+    if (spec) await assertPilotBinding(config, repo, spec);
     return { passed: true, reason: 'Independent regression, configured checks, applicable browser proof, review and Git scope passed', evidence,
       ...(regression ? { regression } : {}) };
   } catch (error) {
-    if (config.pilot && error instanceof CandidateRejected && regression && fresh) {
+    if (spec && error instanceof CandidateRejected && regression && fresh) {
       try {
         await assertCleanRevision(fresh, candidate.sha);
         await assertCleanRevision(candidate.worktree, candidate.sha);
+        await assertPilotBinding(config, repo, spec);
         return { passed: false, retryable: true, reason: 'Independent checks rejected the candidate',
           evidence: [...evidence, safe(error.message)], regression };
-      } catch { /* A changed checkout is infrastructure, not a failed fix. */ }
+      } catch (cause) {
+        // A changed checkout or approval is infrastructure, not a failed fix.
+        if (cause instanceof PilotApprovalChanged) regression = undefined;
+      }
     }
     return { passed: false, reason: 'Verification infrastructure or evidence could not be validated; no candidate approved', evidence,
-      ...(regression ? { regression } : {}) };
+      ...(regression && !(error instanceof PilotApprovalChanged) ? { regression } : {}) };
   } finally { await cleanupProofs(temporary); }
 }
