@@ -1,0 +1,1 @@
+Before planning, editing, reviewing or delegating, read [NightCrew handoff](docs/README.md) and the active issue. Follow the [collaboration contract](docs/collaboration.md). Update shared docs in the same change whenever behavior, evidence, decisions, blockers or ownership change. Keep private session material out of Git.
