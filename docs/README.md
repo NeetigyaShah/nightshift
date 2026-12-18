@@ -1,0 +1,33 @@
+# NightCrew · start here
+
+**Active release: [#1 — live issue triage and labeling](https://github.com/NeetigyaShah/nightshift/issues/1). Not yet qualified.** Build only this feature until a maintainer can use it independently and submit it. The label `ready-for-agent` means specified, not cleared to start out of order.
+
+NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.
+
+## Five-minute handoff
+
+1. Both maintainers and their agents: read the [working agreement](collaboration.md), the active issue and [triage walkthrough](triage.md). Check current issue comments for who owns which paths. Do not assume another agent's local changes exist on your branch.
+2. For runtime changes read the [operating contract](../.agents/skills/nightcrew/SKILL.md) and [design reference](../.agents/skills/nightcrew/references/framework-integration.md). The design is a target, not evidence of working integrations. See the [operator guide](../README.md) for commands.
+3. Before declaring a release read [qualification](qualification.md). Attach proof to the issue. Update this page in the same change as a new decision, blocker, release or handoff.
+
+## Current evidence and next move
+
+- At `2ef805d` the TypeScript control plane has Omega jobs, persistence, nine discovery inputs and guarded publication. Detection is not completed remediation. The bundled Linux broker cannot yet execute the full model repair path. GitHub labels and comments for ordinary triage still need live proof.
+- Arnav's [pilot candidate](https://github.com/NeetigyaShah/nightshift/compare/2ef805d...40a4e4c) adds a no-write single-issue workflow, bounded inspection rounds, restart tests and a separate document-grounded config demo. It is not a live labeling release. Keep the evidence/recovery work; do not require the optional model endpoint or an operational patch worker just to classify an issue.
+- At review, [Sonar](https://sonarcloud.io/project/overview?id=NeetigyaShah_nightshift) reported a failing new-code reliability gate for `2ef805d`; the candidate had no verified passing analysis. Fix actual findings through Tirion and verify the reviewed SHA. No weakening the gate. Vortex entitlement and a production-like confined repair host remain unproven. No qualifying log or demo has been claimed.
+- Next: agree on an owned target, claim #1, reproduce one real label decision with no writes, verify the live effect, then exercise recovery and the release checklist. Track work and evidence on #1, not in a second parallel backlog.
+
+## Delivery order
+
+GitHub issues are the canonical specs. Follow the numbered order, not the branch names.
+
+1. [Triage and label](https://github.com/NeetigyaShah/nightshift/issues/1)
+2. [Duplicates, history and regressions](https://github.com/NeetigyaShah/nightshift/issues/2)
+3. [Isolated bug repair through a verified PR](https://github.com/NeetigyaShah/nightshift/issues/3)
+4. [Sonar technical debt](https://github.com/NeetigyaShah/nightshift/issues/4)
+5. [Acceptance A: first four together](https://github.com/NeetigyaShah/nightshift/issues/5)
+6. [Dependency updates](https://github.com/NeetigyaShah/nightshift/issues/6)
+7. [Flaky tests and opted-in PR checks](https://github.com/NeetigyaShah/nightshift/issues/7)
+8. [Documentation drift](https://github.com/NeetigyaShah/nightshift/issues/8)
+9. [Incident, alert and configuration drift handoff](https://github.com/NeetigyaShah/nightshift/issues/9)
+10. [Acceptance B: all eight, six hours and submission](https://github.com/NeetigyaShah/nightshift/issues/10)
