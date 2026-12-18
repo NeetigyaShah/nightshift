@@ -95,12 +95,18 @@ export function restoreSonarInventory(expected: unknown, json: string): IntakeSt
 export function advanceSonarInventory(state: IntakeState, event: IntakeEvent, now: number): IntakeState {
   if (!state.anchor || state.status === 'held') return state;
   if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - 60_000) return held(state, 'invalid-clock');
-  if (state.status === 'complete') {
-    // A later recheck can invalidate completed evidence; it cannot extend it.
-    return event.kind === 'confirm' && !same(event.current, state.anchor) ? held(state, 'snapshot-changed') : state;
-  }
   if (event.kind === 'page' && (!same(event.before, state.anchor) || !same(event.after, state.anchor))) return held(state, 'snapshot-changed');
   if (event.kind === 'confirm' && !same(event.current, state.anchor)) return held(state, 'snapshot-changed');
+  if (state.status === 'complete') {
+    // Completed inventories are immutable, but a later contradictory receipt
+    // invalidates them. An identical delivery remains harmless.
+    if (event.kind !== 'page') return state;
+    const replay = readSonarInventoryPage(event.page, state.anchor.analysisId);
+    if (!replay) return held(state, 'invalid-page');
+    const recorded = state.pages[replay.index - 1];
+    return recorded && JSON.stringify(recorded) === JSON.stringify(replay)
+      ? state : held(state, 'conflicting-replay');
+  }
   if (state.retryAt !== null && now < state.retryAt) return state;
   if (event.kind === 'provider-error') {
     if (event.status !== 429 && (!Number.isInteger(event.status) || event.status < 500 || event.status > 599)) return held(state, 'provider-refused');

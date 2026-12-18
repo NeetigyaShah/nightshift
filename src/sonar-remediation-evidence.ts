@@ -260,6 +260,12 @@ export function decideSonarRemediation(scope: unknown, evidence: unknown): Remed
   const headCoverage = coverage(after.covered);
   if (after.snapshot !== 'full-branch' || after.findingsScope !== 'all-statuses' || !headCoverage ||
       !reviewedDiff.changes.every(f => baseCoverage.has(f.before) && headCoverage.has(f.after))) return result('hold', 'coverage-incomplete');
+  // A policy can stay unchanged even when the scanner omits a file. The
+  // comparable universe is the actual baseline coverage plus reviewed renames.
+  const renames = new Map(reviewedDiff.changes.map(pair => [pair.before, pair.after]));
+  const expectedPaths = new Set([...baseCoverage].map(file => renames.get(file) ?? file));
+  if (expectedPaths.size !== baseCoverage.size || headCoverage.size !== expectedPaths.size ||
+      [...expectedPaths].some(file => !headCoverage.has(file))) return result('hold', 'coverage-incomplete');
   const candidate = collect(after, headCoverage);
   if (!candidate) return result('hold', 'candidate-pages-incomplete');
   const sameKey = candidate.find(f => f.key === selected.key);
