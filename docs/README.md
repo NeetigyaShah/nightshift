@@ -4,7 +4,9 @@
 
 New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
-For the active release, see the [Issue #3 evidence preflight](issue-3-evidence-preflight.md) for the first review slice, missing prerequisites, and what has not been verified.
+For the active release, see the [Issue #3 evidence preflight](issue-3-evidence-preflight.md) for the initial review slice. The [single-case pilot report](issue-3-pilot-report.md) now distinguishes recorded candidate outcomes, interrupted work and withheld PRs. Neither slice qualifies a live repair.
+
+The [human-supervised Tirion return](issue-3-manual-handoff.md) adds one narrow next step: a maintainer pins a baseline for a specific ordinary CLI behavior, Omega parks, and a matching return resumes the saved graph. It never launches a worker or certifies a fix. The morning report keeps this local handoff separate from the pilot's outcome.
 
 NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.
 
