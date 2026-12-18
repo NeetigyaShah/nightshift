@@ -6,6 +6,8 @@ NightCrew is the submission. The target is a separate real repository we control
 
 ## Five-minute handoff
 
+**Before starting or resuming implementation:** follow the [Tirion session workflow](tirion.md) for branch sync, a detailed Issue #1 planning prompt, scope approval, Build and independent review.
+
 1. Both maintainers and their agents: read the [working agreement](collaboration.md), the active issue and [triage walkthrough](triage.md). Check current issue comments for who owns which paths. Do not assume another agent's local changes exist on your branch.
 2. For runtime changes read the [operating contract](../.agents/skills/nightcrew/SKILL.md) and [design reference](../.agents/skills/nightcrew/references/framework-integration.md). The design is a target, not evidence of working integrations. See the [operator guide](../README.md) for commands.
 3. Before declaring a release read [qualification](qualification.md). Attach proof to the issue. Update this page in the same change as a new decision, blocker, release or handoff.
