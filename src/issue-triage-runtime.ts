@@ -13,6 +13,7 @@ import { createIssueSweep, readIssueSweep } from './issue-triage-sweep.ts';
 import { TriageJournal, type Case, type EffectView } from './issue-triage-journal.ts';
 import { runDetective, runInvestigator } from './issue-triage.ts';
 import { applyIssueTriage } from './issue-triage-effects.ts';
+import { createHistoryRuntime } from './issue-history-runtime.ts';
 
 /** In-process fixture seams, not operator configuration. CLI uses live transports only. */
 export type TriagePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; now?: () => number; fixtureState?: boolean;
@@ -28,7 +29,7 @@ const safeReason = (error: unknown, fallback: string) => error instanceof Triage
 export function triageReport(config: Config, fixtureState = false) {
   const triage = validateTriageConfig(config);
   const journal = new TriageJournal(config.stateDir, triageScope(config, triage), fixtureState);
-  try { return journal.report(); } finally { journal.close(); }
+  try { return journal.report(triage.history); } finally { journal.close(); }
 }
 
 export async function runIssueTriage(config: Config, once: boolean, ports: TriagePorts = {}): Promise<void> {
@@ -41,11 +42,14 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
   let runnerHeartbeat: ReturnType<typeof setInterval> | undefined;
   try {
     const workerId = randomUUID(), kind = `issue-triage-v1:${scope}`;
-    runnerLease = journal.store.claim(`issue-triage-v1:repository:${triage.repositoryId}`, workerId, ttl);
+    const leaseKey = `issue-triage-v1:repository:${triage.repositoryId}`;
+    runnerLease = journal.store.claim(leaseKey, workerId, ttl);
     if (!runnerLease) throw new TriageFault('another-triage-runner-owns-target');
     const lease = runnerLease;
     runnerHeartbeat = setInterval(() => { try { lease.renew(); } catch { /* Every durable transition checks the fence. */ } }, ttl / 3);
     journal.store.startRun();
+    const history = triage.history && createHistoryRuntime({ journal, triage, config: triage.history, env, now,
+      fence: { key: leaseKey, owner: workerId, assert: lease.assert }, fetcher: ports.fetch, assertPolicy: ports.assertPolicy });
     const admission = await (async () => {
       try {
         const remote = createIssueGitHub(slug, triage, env.NIGHTCREW_TRIAGE_APP_KEY, ports.fetch);
@@ -63,6 +67,8 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
         const source = journal.source();
         journal.sourceStatus(source?.watermark ?? triage.startAt, now(), source?.failures ?? 0, reason, now());
         journal.store.log('triage.preflight', { repository: slug, status: 'blocked', reason });
+        // A blocked model/preflight does not give history credentials or prevent its own bounded read slice.
+        await history?.tick();
         throw new TriageFault(reason);
       }
     })();
@@ -221,7 +227,10 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
         if (dead.has(key)) journal.settle(journal.case(item.id)!, now(), 'queue-recovery-limit');
         else dispatch.enqueue({ idempotencyKey: key, kind, maxAttempts: 4, payload: item });
       }
-      await Promise.all(Array.from({ length: config.concurrency ?? 2 }, () => consume()));
+      // Intake goes first. A history tick can proceed independently of model work; always join it before closing Store.
+      const historyWork = history?.tick();
+      try { await Promise.all(Array.from({ length: config.concurrency ?? 2 }, () => consume())); }
+      finally { await historyWork; }
       if (interrupted) throw new TriageFault('fixture-interrupted');
       if (once && fault) throw new TriageFault(fault);
       if (!once) await delay(config.intervalMs ?? 60_000);
