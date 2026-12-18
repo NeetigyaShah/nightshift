@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, lstatSync, mkdirSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
+import { prepareStateDirectory, runLogDirectory, stateIO } from './state-path.ts';
 import type { Signal } from './types.ts';
 import type { AgentWorkflowCheckpoint } from '@future-agi/omega-core';
 
@@ -17,16 +18,20 @@ export function signalKey(signal: Signal): string {
 export class Store {
   readonly db: DatabaseSync;
   private readonly directory: string;
-  private runFile?: string;
+  private runFile?: number;
   constructor(directory: string) {
-    this.directory = directory;
-    mkdirSync(directory, { recursive: true });
-    this.db = new DatabaseSync(join(directory, 'cases.sqlite'));
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+    this.directory = prepareStateDirectory(directory);
+    this.db = stateIO(() => new DatabaseSync(join(this.directory, 'cases.sqlite')));
+    try {
+      stateIO(() => this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY, repo TEXT NOT NULL, signal TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', due INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, checkpoint TEXT, updated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS outputs(case_id TEXT NOT NULL, stage TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(case_id,stage));
       CREATE TABLE IF NOT EXISTS ownership(key TEXT PRIMARY KEY, case_id TEXT NOT NULL, token TEXT NOT NULL, expires INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS status(id INTEGER PRIMARY KEY, time TEXT NOT NULL, case_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS status(id INTEGER PRIMARY KEY, time TEXT NOT NULL, case_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);`));
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
   inbox(signal: Signal, pilot = false): string {
     // A pilot owns one GitHub issue in this state directory, not each version of its body.
@@ -82,21 +87,34 @@ export class Store {
     return { assert, renew: () => { assert(); this.db.prepare('UPDATE ownership SET expires=? WHERE key=? AND token=?').run(Date.now() + ttl, key, token); }, release: () => { this.db.prepare('DELETE FROM ownership WHERE key=? AND token=?').run(key, token); } };
   }
   startRun(): void {
-    const directory = join(this.directory, 'runs');
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (!lstatSync(directory).isDirectory()) throw new Error('Run logs require a real directory');
-    this.runFile = join(directory, `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.jsonl`);
+    stateIO(() => {
+      const directory = runLogDirectory(this.directory);
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      runLogDirectory(this.directory);
+      if (this.runFile !== undefined) closeSync(this.runFile);
+      this.runFile = undefined;
+      // Exclusive creation refuses an existing entry, including a dangling link.
+      // Keep the descriptor so a later replacement cannot redirect an append.
+      this.runFile = openSync(join(directory, `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.jsonl`), 'ax', 0o600);
+    });
   }
   log(event: string, detail: unknown, id?: string): void {
     const time = new Date().toISOString();
     const safe = redact(detail);
     this.db.prepare('INSERT INTO status(time,case_id,event,detail) VALUES(?,?,?,?)').run(time, id ?? null, event, safe);
     const entry = JSON.stringify({ time, event, caseId: id, detail: JSON.parse(safe) });
-    if (this.runFile) appendFileSync(this.runFile, `${entry}\n`, { mode: 0o600 });
+    const runFile = this.runFile;
+    if (runFile !== undefined) stateIO(() => appendFileSync(runFile, `${entry}\n`));
     console.log(entry);
   }
   report(): unknown[] {
     return this.db.prepare('SELECT time,case_id,event,detail FROM status ORDER BY id DESC LIMIT 500').all();
   }
-  close(): void { this.db.close(); }
+  close(): void {
+    const runFile = this.runFile;
+    this.runFile = undefined;
+    try {
+      if (runFile !== undefined) stateIO(() => closeSync(runFile));
+    } finally { this.db.close(); }
+  }
 }

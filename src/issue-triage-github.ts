@@ -1,5 +1,5 @@
 import { createPrivateKey, sign } from 'node:crypto';
-import { hashTriage, id, record, utc, type TriageConfig } from './issue-triage-config.ts';
+import { id, record, utc, type TriageConfig } from './issue-triage-config.ts';
 import { requestJson, TriageFault } from './issue-triage-http.ts';
 
 const origin = 'https://api.github.com';
@@ -95,20 +95,9 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
       if (!bot || id(bot.id) !== app.botId || bot.login !== app.botLogin || bot.type !== 'Bot') throw denied();
       if (settings.effects.labels || settings.effects.reply) await access(true);
     },
-    async issues(since: string): Promise<unknown[]> {
-      const path = `${prefix}/issues?state=all&sort=updated&direction=asc&since=${encodeURIComponent(since)}`;
-      const first = await readPages(path, 30);
-      if (first.length < 30) return first;
-      // GitHub's offset pages are not a snapshot. Do not move the cursor on a visibly shifting sweep.
-      const snapshot = (rows: unknown[]) => rows.map(raw => {
-        const row = record(raw);
-        return [row?.id, row?.number, row?.updated_at, row?.title, row?.body, row?.state, row?.locked];
-      });
-      const entries = snapshot(first);
-      if (new Set(entries.map(row => row[0])).size !== first.length ||
-          hashTriage(entries) !== hashTriage(snapshot(await readPages(path, 30)))) throw new TriageFault('github-pagination-unstable', 15_000);
-      return first;
-    },
+    issuePage: (since: string, page: number, perPage: number) => read(
+      `${prefix}/issues?state=all&sort=updated&direction=asc&since=${encodeURIComponent(since)}&per_page=${perPage}&page=${page}`,
+      4 * 1024 * 1024),
     issue: (number: number) => read(issuePath(number)),
     labels: () => readPages(`${prefix}/labels`, 50),
     comments: (number: number) => readPages(`${issuePath(number)}/comments`, 30),

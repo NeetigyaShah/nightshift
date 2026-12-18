@@ -38,7 +38,8 @@ export function retryDelay(response: Response): number | undefined {
   if (response.status !== 429 && !(response.status === 403 && (retry || response.headers.get('x-ratelimit-remaining') === '0')) && response.status < 500) return;
   const retryMs = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : retry ? Date.parse(retry) - Date.now() : NaN;
   const resetMs = reset ? Number(reset) * 1000 - Date.now() : NaN;
-  return Math.min(300_000, Math.max(1_000, Number.isFinite(retryMs) ? retryMs : Number.isFinite(resetMs) ? resetMs : 15_000));
+  const delay = Number.isFinite(retryMs) ? retryMs : Number.isFinite(resetMs) ? resetMs : 60_000;
+  return Math.max(1_000, delay);
 }
 
 export async function requestJson(fetcher: typeof fetch, origin: string, path: string, token: string,
@@ -57,6 +58,10 @@ export async function requestJson(fetcher: typeof fetch, origin: string, path: s
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     const delay = retryDelay(response);
+    if (options.github && options.method === 'POST' && delay !== undefined &&
+        (response.status === 429 || response.status === 403)) {
+      throw new TriageFault('github-write-rate-rejected', delay);
+    }
     throw new TriageFault(delay === undefined ? 'scope-or-request-refused' : 'upstream-backoff', delay);
   }
   return limitResponse(response, options.max ?? 1024 * 1024);

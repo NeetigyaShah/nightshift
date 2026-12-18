@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { groups, hashTriage, id, record, sha, utc, type TriageConfig } from './issue-triage-config.ts';
 import { TriageFault } from './issue-triage-http.ts';
 import type { IssueGitHub } from './issue-triage-github.ts';
@@ -83,7 +84,13 @@ export async function readPinnedExcerpts(remote: Pick<IssueGitHub, 'git'>, setti
           typeof blob.size !== 'number' || !Number.isSafeInteger(blob.size) || blob.size < 1 || blob.size > 65_536 ||
           blob.content.length > 100_000 || !/^[A-Za-z0-9+/=\r\n]+$/.test(blob.content)) throw bad();
       const bytes = Buffer.from(blob.content, 'base64');
-      if (bytes.length !== blob.size || createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') !== current) throw bad();
+      // Use Git's own object format and collision checks, never a security digest or a checkout's filters.
+      const objectId = spawnSync('git', ['hash-object', '--no-filters', '--stdin'], {
+        input: bytes, encoding: 'utf8', timeout: 5_000, cwd: tmpdir(),
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_CEILING_DIRECTORIES: tmpdir() },
+      });
+      if (bytes.length !== blob.size || objectId.status !== 0 || objectId.stdout.trim() !== current) throw bad();
       try { lines = new TextDecoder('utf-8', { fatal: true }).decode(bytes).split(/\r?\n/); }
       catch { throw bad(); }
       blobs.set(current, lines);

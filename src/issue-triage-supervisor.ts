@@ -15,9 +15,23 @@ export function createIssueSupervisor(settings: TriageConfig['worker'], secret: 
     requestJson(fetcher, settings.origin, path, token, { method: 'POST', input, max, timeout });
   const proven = (proof: Record<string, unknown> | undefined) => proof?.protocol === protocol &&
     proof.providerRoute === settings.route && flags.every(flag => proof[flag] === true);
+  let refreshAt = 0;
+  let probe: Promise<void> | undefined;
+  async function checkReadiness() {
+    const nonce = randomUUID();
+    const reply = record(await post('/v1/preflight', { protocol, nonce, providerRoute: settings.route }, 8192, 55_000));
+    if (reply?.nonce !== nonce || reply.providerReady !== true || !proven(record(reply.proof))) throw rejected();
+    refreshAt = Date.now() + 240_000;
+  }
+  function preflight() {
+    if (Date.now() < refreshAt) return Promise.resolve();
+    probe ??= checkReadiness().finally(() => { probe = undefined; });
+    return probe;
+  }
   const supervisor: ConfinedTirionSupervisor = {
     async prepare(scope) {
       if (scope.protocol !== protocol || scope.providerRoute !== settings.route) throw rejected();
+      await preflight();
       const nonce = randomUUID();
       const response = record(await post('/v1/leases', { ...scope, nonce }));
       const proof = record(response?.proof), lease = response?.leaseId;
@@ -42,9 +56,5 @@ export function createIssueSupervisor(settings: TriageConfig['worker'], secret: 
       };
     },
   };
-  return { worker: createTirionIssueWorker(supervisor), async preflight() {
-    const nonce = randomUUID();
-    const reply = record(await post('/v1/preflight', { protocol, nonce, providerRoute: settings.route }));
-    if (reply?.nonce !== nonce || reply.providerReady !== true || !proven(record(reply.proof))) throw rejected();
-  } };
+  return { worker: createTirionIssueWorker(supervisor), preflight };
 }

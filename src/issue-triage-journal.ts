@@ -7,7 +7,7 @@ import type { IssueView } from './issue-triage-intake.ts';
 import type { DetectiveOutcome, IssueTriagePacket, TriageDecision } from './issue-triage.ts';
 import { TriageFault } from './issue-triage-http.ts';
 
-export type EffectRecord = { case_id: string; effect: string; payload: string; status: 'intent' | 'confirmed' | 'held';
+export type EffectRecord = { case_id: string; effect: string; payload: string; status: 'intent' | 'confirmed' | 'held' | 'rejected';
   reason: string; receipt: string | null; attempted: number; updated: number };
 export type EffectView = { effect: string; status: 'not-attempted' | 'confirmed' | 'held' | 'stale'; reason: string };
 export type Case = {
@@ -75,12 +75,13 @@ export class TriageJournal {
       VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(key, this.scope, issue.number, issue.url, issue.revision, packet ? JSON.stringify(packet) : null,
       packet ? 'pending' : 'done', now, now, now, reason);
   }
-  admitPoll(entries: Admission[], watermark: string, now: number, assertOwned: () => void): void {
+  admitPoll(entries: Admission[], watermark: string, now: number, assertOwned: () => void, saveProgress?: () => void): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       assertOwned();
       for (const entry of entries) this.admit(entry, now);
       this.sourceStatus(watermark, now, 0, 'polled', now);
+      saveProgress?.();
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
@@ -109,8 +110,19 @@ export class TriageJournal {
     return this.db.prepare('SELECT * FROM issue_triage_v1_effect WHERE repository=? AND number=? AND effect=?').get(repository, number, effect) as EffectRecord | undefined;
   }
   intent(row: Case, repository: string, effect: string, payload: string, now: number): void {
-    this.db.prepare(`INSERT INTO issue_triage_v1_effect VALUES(?,?,?,?,?,'intent','dispatch-outcome-unknown',NULL,?,?)`)
+    const result = this.db.prepare(`INSERT INTO issue_triage_v1_effect VALUES(?,?,?,?,?,'intent','dispatch-outcome-unknown',NULL,?,?)
+      ON CONFLICT(repository,number,effect) DO UPDATE SET case_id=excluded.case_id,payload=excluded.payload,
+      status=excluded.status,reason=excluded.reason,receipt=NULL,attempted=excluded.attempted,updated=excluded.updated
+      WHERE status='rejected' AND updated<=excluded.attempted`)
       .run(repository, row.number, effect, row.id, payload, now, now);
+    if (!result.changes) throw new TriageFault('effect-fence-lost');
+  }
+  rejectRateLimit(repository: string, number: number, effect: string, retryAt: number): void {
+    // Keep the earliest permitted retry durable even if we crash before settling the case.
+    if (!this.db.prepare(`UPDATE issue_triage_v1_effect SET status='rejected',reason='github-write-rate-rejected',updated=?
+      WHERE repository=? AND number=? AND effect=? AND status='intent'`).run(retryAt, repository, number, effect).changes) {
+      throw new TriageFault('effect-fence-lost');
+    }
   }
   receipt(repository: string, number: number, effect: string, status: 'confirmed' | 'held', reason: string, receipt: string | null, now: number): void {
     if (!this.db.prepare(`UPDATE issue_triage_v1_effect SET status=?,reason=?,receipt=?,updated=? WHERE repository=? AND number=? AND effect=? AND status!='confirmed'`)
@@ -129,7 +141,8 @@ export class TriageJournal {
             labels: decision.labels, answerEvidence: decision.answer?.citations, abstention: decision.abstention } : null,
           delivery: json<EffectView[]>(row.delivery) ?? [],
           effects: effects.map(effect => ({ effect: effect.effect, attempted: time(effect.attempted), confirmed: effect.status === 'confirmed',
-            status: effect.status, reason: effect.reason, receipt: effect.receipt, updated: time(effect.updated) })),
+            status: effect.status, reason: effect.reason, receipt: effect.receipt,
+            ...(effect.status === 'rejected' ? { retryAt: time(effect.updated) } : { updated: time(effect.updated) }) })),
           ...(effects.some(effect => effect.status !== 'confirmed') || row.reason === 'effect-held' ? { moderator: 'Check the authorized issue timeline before any manual retry.' } : {}),
         };
       }),

@@ -24,6 +24,8 @@ npm ci
 
 Keep operator configuration, state, feeds, credentials, and `repair-policy.json` **outside the target repository**. Use your own authorized checkout's absolute path; the following Unix paths are placeholders to replace. On Windows use absolute paths with forward slashes or JSON-escaped backslashes. Never commit credentials or put them in feeds or logs.
 
+`stateDir` and `--state-dir` are now **relative names** under `~/.nightcrew-state` or the pre-existing private absolute directory in `NIGHTCREW_STATE_ROOT`. Use letters, numbers, hyphens and underscores; start each segment with a letter or number. Keep the root private (0700 on Linux, private ACLs on Windows). To reuse existing state, stop the runner, select its private parent as the root and use its directory name as the selector. Preserve the databases, receipts and logs together; starting with empty state can repeat work.
+
 Create an external snapshot file, for example `/absolute/operator/config-snapshot.json`, containing two nested desired/actual objects:
 
 ```json
@@ -34,7 +36,7 @@ Create an external config file (`FILE`) like this:
 
 ```json
 {
-  "stateDir": "/absolute/operator/nightcrew-state",
+  "stateDir": "nightcrew-state",
   "repos": [{
     "slug": "YOUR_OWNER/YOUR_REPO",
     "path": "/absolute/path/to/your/checkout",
@@ -87,7 +89,7 @@ From the NightCrew checkout in PowerShell, use the bundled sample (or substitute
 
 ```powershell
 $snapshot = (Resolve-Path 'examples/config-triage/snapshot.json').Path
-$known = Join-Path $env:TEMP ('nightcrew-known-' + [guid]::NewGuid().ToString('N'))
+$known = 'nightcrew-known-' + [guid]::NewGuid().ToString('N')
 $doc = 'examples/config-triage/retry-behavior.md'
 npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc $doc --pause-after-detective
 npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc $doc
@@ -101,7 +103,7 @@ Use a fresh state directory and select the schema-only document instead of the b
 
 ```powershell
 $snapshot = (Resolve-Path 'examples/config-triage/snapshot.json').Path
-$unknown = Join-Path $env:TEMP ('nightcrew-unknown-' + [guid]::NewGuid().ToString('N'))
+$unknown = 'nightcrew-unknown-' + [guid]::NewGuid().ToString('N')
 npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $unknown --doc 'examples/config-triage/retry-schema.md'
 ```
 

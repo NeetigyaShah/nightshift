@@ -1,6 +1,6 @@
 # Qualification checklist
 
-Use the [official event FAQ](https://www.wemakedevs.org/hackathons/nightshift/) and [rules](https://www.wemakedevs.org/hackathons/nightshift/rules). **Team policy:** every feature must be independently submission-ready. The two combined runs are additional integration gates, not eight extra organizer requirements. Plan backward from 23 December 2026, 23:59 IST. Do not claim readiness on partial evidence.
+Use the [official event FAQ](https://www.wemakedevs.org/hackathons/nightshift/) and [rules](https://www.wemakedevs.org/hackathons/nightshift/rules). **Team policy:** each feature requires a working implementation, focused checks and the unchanged PR quality gate. Live target testing, recorded crash recovery and the continuous six-hour run occur together after feature 4 (#5), then after feature 8 (#10), not per feature. Plan backward from 23 December 2026, 23:59 IST. Do not claim readiness on partial evidence.
 
 ## Before a run
 

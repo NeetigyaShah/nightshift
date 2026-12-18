@@ -69,7 +69,10 @@ export async function applyIssueTriage(decision: TriageDecision, ctx: EffectsCon
     const previous = journal.effect(repositoryId, row.number, effect.key);
     // Stable per issue across revisions: never restore a label a human removed, or post a second reply.
     if (previous?.status === 'confirmed') { results.push(note('not-attempted', 'effect-already-confirmed')); continue; }
-    if (previous) { results.push(await reconcile(effect, previous, false)); continue; }
+    if (previous?.status === 'rejected') {
+      const remaining = previous.updated - now();
+      if (remaining > 0) throw new TriageFault('github-write-rate-rejected', remaining);
+    } else if (previous) { results.push(await reconcile(effect, previous, false)); continue; }
     let pending: EffectRecord | undefined;
     const beforeDispatch = async () => {
       await checkLabelPolicy(remote, config);
@@ -112,7 +115,12 @@ export async function applyIssueTriage(decision: TriageDecision, ctx: EffectsCon
         results.push(note(reason === 'stale-revision' ? 'stale' : routine ? 'not-attempted' : 'held', reason));
         continue;
       }
-      // Once intent is durable no error is permission to send again. Only independently observed state confirms it.
+      if (error instanceof TriageFault && error.reason === 'github-write-rate-rejected' && error.delayMs !== undefined) {
+        assertOwned();
+        journal.rejectRateLimit(repositoryId, row.number, effect.key, now() + error.delayMs);
+        throw error;
+      }
+      // A transport error or server failure may follow an accepted mutation. Reconcile; never resend.
     }
     if (!pending) throw new TriageFault('effect-intent-missing');
     ctx.afterDispatch?.(row.number, effect.key);

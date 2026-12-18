@@ -194,10 +194,11 @@ test('wrong target, unknown labels, missing worker proof, and bounded poll failu
     await assert.rejects(f.run(), /worker-proof-unavailable/);
     f.toggles.noProof = false;
     f.toggles.capped = true;
-    await assert.rejects(f.run(), /github-page-cap/);
+    await f.run();
     const report = await f.report();
     assert.equal(report.source?.watermark, f.settings.startAt);
-    assert.equal(report.source?.reason, 'github-page-cap');
+    assert.equal(report.source?.reason, 'github-pagination-unstable');
+    assert.ok(Date.parse(report.source.due) > Date.parse(f.updated()));
     assert.deepEqual(report.entries, []);
     assert.deepEqual(f.asks, []);
     assert.deepEqual(f.effects, []);

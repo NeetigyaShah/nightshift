@@ -8,7 +8,8 @@ import { hashTriage, triageScope, validateTriageConfig } from './issue-triage-co
 import { createIssueGitHub } from './issue-triage-github.ts';
 import { createIssueSupervisor } from './issue-triage-supervisor.ts';
 import { TriageFault } from './issue-triage-http.ts';
-import { checkLabelPolicy, decodeIssue, freezeIssue, overlapMs, readPinnedExcerpts, settlingMs, type IssueView } from './issue-triage-intake.ts';
+import { checkLabelPolicy, decodeIssue, freezeIssue, readPinnedExcerpts, type IssueView } from './issue-triage-intake.ts';
+import { createIssueSweep, readIssueSweep } from './issue-triage-sweep.ts';
 import { TriageJournal, type Case, type EffectView } from './issue-triage-journal.ts';
 import { runDetective, runInvestigator } from './issue-triage.ts';
 import { applyIssueTriage } from './issue-triage-effects.ts';
@@ -68,26 +69,19 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
     const { remote, worker, excerpts } = admission;
     const dispatch = createWorkQueue({ eventStore: createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') }), leaseVisibilityMs: ttl });
     queue = dispatch;
+    const sweep = createIssueSweep(journal);
     const freeze = (issue: IssueView) => ({ issue, packet: freezeIssue(issue, slug, triage, excerpts) });
     async function poll(): Promise<string | undefined> {
       const t = now(), source = journal.source();
       if (source && source.due > t) return;
       const previous = source?.watermark ?? triage.startAt;
-      const since = new Date(Math.max(Date.parse(triage.startAt) - 1_000, Date.parse(previous) - overlapMs)).toISOString();
       try {
-        const issues = new Map<number, IssueView>();
-        for (const raw of await remote.issues(since)) {
+        const batch = await readIssueSweep(remote.issuePage, sweep.load(), triage.startAt, previous, t);
+        const entries = batch.rows.flatMap(raw => {
           const view = decodeIssue(raw, slug, triage);
-          if (!view || view.bot || view.updatedAt < triage.startAt) continue;
-          const prior = issues.get(view.number);
-          if (prior && prior.revision !== view.revision) {
-            const current = decodeIssue(await remote.issue(view.number), slug, triage);
-            if (!current || current.number !== view.number || current.bot) throw new TriageFault('issue-changed-during-poll');
-            issues.set(current.number, current);
-          } else if (!prior) issues.set(view.number, view);
-        }
-        const watermark = new Date(Math.max(Date.parse(previous), t - settlingMs)).toISOString();
-        journal.admitPoll([...issues.values()].map(freeze), watermark, now(), () => lease.assert());
+          return view && !view.bot && view.updatedAt >= triage.startAt ? [freeze(view)] : [];
+        });
+        journal.admitPoll(entries, batch.watermark, now(), () => lease.assert(), () => sweep.save(batch.cursor));
       } catch (error) {
         lease.assert();
         const failures = Math.min(6, (source?.failures ?? 0) + 1);

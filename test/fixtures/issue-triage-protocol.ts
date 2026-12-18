@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +18,7 @@ const docs = 'The quickstart points readers at the obsolete settings filename.';
 const answer = 'The service reads settings.json in its working directory.';
 const feature = 'The exporter does not include a bulk report control.';
 const text = Buffer.from([bug, docs, answer, feature].join('\n'));
-const blob = createHash('sha1').update(`blob ${text.length}\0`).update(text).digest('hex');
+const blob = 'e2306b134e1089fec0beccf91d0cc99b24ba3ff6'; // git hash-object of the pinned fixture
 const commit = 'a'.repeat(40), tree = 'b'.repeat(40);
 const policyNames = ['type: bug', 'type: docs', 'triage: hold'];
 const repository = { id: 42, full_name: slug, archived: false, disabled: false, has_issues: true };
@@ -50,6 +50,7 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
   const asks: { role: string; title: string }[] = [];
   const leases = new Map<string, { role: string; nonce: string }>();
   const toggles: { duplicate?: boolean; capped?: boolean; rateOnce?: boolean; noProof?: boolean; hideComments?: boolean;
+    rejectPost?: number; loseResponse?: boolean; corruptBlob?: boolean; ambiguousPost?: boolean;
     beforeIssueRead?: (row: Issue) => void | Promise<void> } = {};
   const issue = (number: number, title: string, isBot = false) => {
     const row = makeIssue(number, title, updated(), isBot);
@@ -117,7 +118,8 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
     if (route === `${prefix}/labels`) return reply(policyNames.map(name => ({ name })));
     if (route === `${prefix}/git/commits/${commit}`) return reply({ sha: commit, tree: { sha: tree } });
     if (route === `${prefix}/git/trees/${tree}`) return reply({ sha: tree, truncated: false, tree: [{ path: 'evidence.txt', sha: blob, type: 'blob', mode: '100644' }] });
-    if (route === `${prefix}/git/blobs/${blob}`) return reply({ sha: blob, size: text.length, encoding: 'base64', content: text.toString('base64') });
+    if (route === `${prefix}/git/blobs/${blob}`) return reply({ sha: blob, size: text.length, encoding: 'base64',
+      content: (toggles.corruptBlob ? Buffer.alloc(text.length) : text).toString('base64') });
     if (route === `${prefix}/issues`) {
       polls.push(url.searchParams.get('since')!);
       const all = [...rows.values()];
@@ -133,12 +135,15 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
       if (toggles.hideComments) return new Response('PRIVATE_UPSTREAM_ERROR', { status: 403 });
       return reply(current);
     }
+    if (toggles.rejectPost === number) return new Response(null, { status: 429, headers: { 'retry-after': '360' } });
+    if (toggles.ambiguousPost) return new Response(null, { status: 503 });
     if (match[2] === 'labels') {
       effects.push({ number, name: data.labels[0] }); row.labels.push({ name: data.labels[0] }); row.updated_at = updated();
       return reply(row.labels);
     }
     const comment = { id: 1000 + current.length, user: bot, body: data.body };
     effects.push({ number, name: 'reply' }); comments.set(number, [...current, comment]); row.updated_at = updated();
+    if (toggles.loseResponse) throw new Error('response lost');
     return reply(comment);
   };
   const ports: TriagePorts = { fetch, fixtureState: true, now: () => now,
