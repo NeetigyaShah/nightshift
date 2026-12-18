@@ -16,7 +16,7 @@ Write the actual brief in full before dispatch. The receiver has no chat history
 - **Safety and recovery:** trust boundary, evidence required before action, idempotency identity, interrupted effect to reconcile, revocation behavior, conditions requiring refusal, and how to limit the failure to this case.
 - **Acceptance and return:** realistic positive, negative and restart scenarios at the run/report boundary. Name the checks allowed in the lane. Return changed paths, commands and actual results, unresolved risks and the proposed docs delta. Never treat a proposed plan or passing fixture as live proof.
 
-For a filled-in example see [the triage brief](triage.md). A short instruction such as “build the agent” is insufficient.
+For a filled-in example see [the triage brief](triage.md). A short instruction such as “build the agent” is insufficient. Pair every brief with a [slice contract](slice-contract.md) that fixes the trust boundary, target and deferred proof.
 
 ## End each change with a handoff
 

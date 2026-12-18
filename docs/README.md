@@ -1,6 +1,8 @@
 # NightCrew · start here
 
-**Active release: [#1 — live issue triage and labeling](https://github.com/NeetigyaShah/nightshift/issues/1). Not yet qualified.** Build only this feature until a maintainer can use it independently and submit it. The label `ready-for-agent` means specified, not cleared to start out of order.
+**Active release: [#2 — duplicates, history and regressions](https://github.com/NeetigyaShah/nightshift/issues/2).** [#1 — triage and labeling](https://github.com/NeetigyaShah/nightshift/issues/1) merged to `main` in PR #11 (`8233cc0`); its live proof is carried by #5. Build only the active feature until a maintainer can use it independently. The label `ready-for-agent` means specified, not cleared to start out of order.
+
+New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
 NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.
 
@@ -12,6 +14,10 @@ NightCrew is the submission. The target is a separate real repository we control
 2. For runtime changes read the [operating contract](../.agents/skills/nightcrew/SKILL.md) and [design reference](../.agents/skills/nightcrew/references/framework-integration.md). The design is a target, not evidence of working integrations. See the [operator guide](../README.md) for commands.
 3. Before declaring a release read [qualification](qualification.md). Attach proof to the issue. Update this page in the same change as a new decision, blocker, release or handoff.
 
+## Checks
+
+Run `npm run check` and `npm test` with Node 22.24 or newer: `$LOCALAPPDATA/NightCrew/toolchain/node_modules/node/bin/node.exe` on the maintainer Windows machine. System Node 22.14 cannot strip TypeScript types. Run them before every push, and read all [Sonar](https://sonarcloud.io/project/overview?id=NeetigyaShah_nightshift) findings before fixing any (see [Sonar triage](retro-issue-1.md#sonar-triage)).
+
 ## Current evidence and next move
 
 - At `2ef805d` the TypeScript control plane has Omega jobs, persistence, nine discovery inputs and guarded publication. Detection is not completed remediation. The bundled Linux broker cannot yet execute the full model repair path. GitHub labels and comments for ordinary triage still need live proof.
@@ -19,7 +25,7 @@ NightCrew is the submission. The target is a separate real repository we control
 - At review, [Sonar](https://sonarcloud.io/project/overview?id=NeetigyaShah_nightshift) reported a failing new-code reliability gate for `2ef805d`; the candidate had no verified passing analysis. Fix actual findings through Tirion and verify the reviewed SHA. No weakening the gate. Vortex entitlement and a production-like confined repair host remain unproven. No qualifying log or demo has been claimed.
 - The #1 reliability patch on `feat/model1.0` makes discovery's key ordering explicit without changing persisted delivery IDs. A regression test checks paths with non-ASCII keys and pins the existing ID. This is a reliability change, not live issue classification or labeling evidence.
 - The #1 integration candidate adds standalone `run`/`report` triage over scoped App and worker clients, durable review, and additive effects. Local protocol fixtures cover first-run report, stale revision and interrupted dispatch; they are not live effects or proof of supervisor confinement. Use the [operator setup](triage.md#operator-setup-and-first-run).
-- PR #11 remediation: durable bounded sweeps, rejection-aware POST retries and a [worker deployment guide](worker.md). Review focused checks and the current Sonar analysis before merge. Live App/worker proof, actual target effects, recorded recovery and the six-hour campaign are scheduled for #5 after feature 4, then #10. These are not per-feature PR requirements. Track the implementation on #1.
+- PR #11 (merged): durable bounded sweeps, rejection-aware POST retries and a [worker deployment guide](worker.md). TypeScript passed, 57 of 58 tests passed (one POSIX-permission test skipped on Windows) and the Sonar gate passed on `195e947`. Three `tssecurity:S8707` path-traversal findings were resolved as false positives: `stateDir` is operator configuration and is confined by `state-path.ts`. Not proven: live GitHub effects, the Linux worker, recorded recovery and the six-hour campaign. These move to #5, then #10.
 
 ## Delivery order
 
