@@ -95,7 +95,7 @@ npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc 
 npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc $doc
 ```
 
-The first command exits after SQLite saves Detective with `completed: ["input", "detective"]` and `next: ["investigator"]`. The second command is a new process: it logs `local-triage.resumed` and starts only Investigator using the frozen inputs. Expect a cited explanation that fewer retries give the sample service fewer chances to recover from a transient failure. Run the second command again to read the saved note without making a model call. After an abrupt kill, an unfinished step can be rerun after the old process's lease expires (up to 30 seconds); a saved Detective step is not rerun. Keep the same arguments and state to resume; state and UTC logs are under `$known/model-triage-v2/`.
+The first command exits after SQLite saves Detective with `completed: ["input", "detective"]` and `next: ["investigator"]`. The second process resumes only Investigator with the frozen inputs. Run it again to read the saved note without another model call. After an abrupt kill, an unfinished step can rerun after lease expiry (up to 30 seconds). Keep the same arguments to resume: local sessions use `.local-triage/<SHA-256 of the UTF-8 session name>/` under the operator root, separate from live state.
 
 ### Example 2: docs do not explain the impact
 

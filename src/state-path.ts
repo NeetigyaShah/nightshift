@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -76,7 +77,9 @@ function inspect(directory: string, privateState: boolean): void {
 export function operatorStateDirectory(selector: string, local = false): string {
   const parts = selector.split(/[\\/]/);
   if (parts.some(part => part.length > 64 || !/^[a-z\d]/i.test(part) || /[^a-z\d_-]/i.test(part) || windowsDevice(part) || part.toLowerCase() === 'runs')) unsafe();
-  if (local) parts.push('model-triage-v2');
+  // A local model invocation may choose a session ID, never a filesystem location
+  // or the state of a live publisher. Only a fixed-width digest crosses this boundary.
+  const names = local ? ['.local-triage', createHash('sha256').update(selector).digest('hex')] : parts;
   return stateIO(() => {
     const override = process.env.NIGHTCREW_STATE_ROOT;
     const root = absoluteDirectory(override ?? join(realpathSync.native(homedir()), '.nightcrew-state'));
@@ -84,11 +87,11 @@ export function operatorStateDirectory(selector: string, local = false): string 
     checkAncestors(root);
     if (override !== undefined && !lstatSync(root, { throwIfNoEntry: false })) unsafe();
     checkPrivate(root);
-    const directory = join(root, ...parts);
+    const directory = join(root, ...names);
     const child = relative(root, directory);
     if (!child || isAbsolute(child) || child === '..' || child.startsWith(`..${sep}`)) unsafe();
     let current = root;
-    for (const part of parts) {
+    for (const part of names) {
       current = join(current, part);
       directoryChain(current);
       checkPrivate(current);

@@ -37,7 +37,7 @@ export function createWorkerProtocol(options: { token: string; route: string; ru
       if (!lease.pending && lease.expires + 120_000 <= now()) leases.delete(id);
     }
   };
-  const active = () => probes.size + [...leases.values()].filter(l => l.pending || (!l.spent && l.expires > now())).length;
+  const active = () => probes.size + [...leases.values()].filter(l => l.pending !== undefined || (!l.spent && l.expires > now())).length;
   async function execute(stdin: string, budget: number, controller: AbortController, disconnect?: AbortSignal) {
     const cancel = () => controller.abort();
     disconnect?.addEventListener('abort', cancel, { once: true });

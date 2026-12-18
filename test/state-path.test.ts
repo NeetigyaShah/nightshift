@@ -39,7 +39,10 @@ test('operator selectors are strict descendants, not paths, SQLite URIs or optio
     assert.throws(() => operatorStateDirectory(input), unsafe);
   }
   assert.equal(operatorStateDirectory('pilot_A/phase-2'), join(root, 'pilot_A', 'phase-2'));
-  assert.equal(operatorStateDirectory('pilot_A', true), join(root, 'pilot_A', 'model-triage-v2'));
+  const session = operatorStateDirectory('pilot_A', true);
+  assert.match(session.slice(join(root, '.local-triage').length), /^[/\\][a-f0-9]{64}$/);
+  assert.notEqual(session, operatorStateDirectory('pilot_A'));
+  assert.equal(session, operatorStateDirectory('pilot_A', true));
   assert.deepEqual(readdirSync(root), []);
   process.env.NIGHTCREW_STATE_ROOT = 'relative-root';
   assert.throws(() => operatorStateDirectory('pilot'), unsafe);
