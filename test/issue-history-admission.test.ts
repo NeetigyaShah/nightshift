@@ -40,7 +40,7 @@ function setup(t: TestContext) {
     return journal.case(hashTriage([scope, number, issue.revision]))!;
   }
   const admission = (owner: TriageJournal, opinion: Parameters<typeof createHistoryAdmission>[3], assertOwned = () => {}) =>
-    createHistoryAdmission(owner, repository.id, assertOwned, opinion, row => owner.packet(row));
+    createHistoryAdmission(owner, repository.id, assertOwned, opinion, row => owner.packet(row), () => clock);
   return { journal, open, add, admission };
 }
 
@@ -99,8 +99,22 @@ test('malformed opinions and invalid citations leave admission pending without a
     await gate.admit(first);
     assert.equal(await gate.admit(second), undefined);
     assert.equal(gate.claim(second), undefined);
-    assert.ok(journal.pending(clock).some(row => row.id === second.id));
+    assert.ok(!journal.pending(clock).some(row => row.id === second.id));
+    assert.ok(journal.pending(clock + 60_000).some(row => row.id === second.id));
   }
+});
+
+test('failed comparisons rotate behind later reports even if the next tick runs late', async t => {
+  const { journal, add, admission } = setup(t);
+  const first = add(1, a);
+  const gate = admission(journal, async () => { throw new Error('offline'); });
+  await gate.admit(first);
+  const stalled = Array.from({ length: 8 }, (_, i) => add(i + 2, b));
+  for (const row of stalled) await gate.admit(row);
+  const next = add(10, b);
+  const ready = journal.pending(clock + 90_000).filter(row => row.id !== first.id);
+  assert.equal(ready[0]?.id, next.id);
+  assert.equal(journal.case(stalled[0]!.id)?.retries, 0);
 });
 
 test('SQLite restart retries a pending admission after an opinion outage', async t => {
@@ -118,7 +132,8 @@ test('SQLite restart retries a pending admission after an opinion outage', async
   const reopened = open();
   const online = admission(reopened, async () => approve(b, a));
   const pending = reopened.case(second.id)!;
-  assert.ok(reopened.pending(clock).some(row => row.id === pending.id));
+  assert.ok(!reopened.pending(clock + 59_999).some(row => row.id === pending.id));
+  assert.ok(reopened.pending(clock + 60_000).some(row => row.id === pending.id));
   assert.equal(online.claim(pending), undefined);
   assert.deepEqual(await online.admit(pending), { canonical: first.id });
   assert.equal(online.claim(pending)?.canonical, first.id);

@@ -54,7 +54,7 @@ Set the exact authorized repository ID and configured slug. Provision a **differ
 
 ## Independent review and delivery
 
-If an admission opinion is unavailable or malformed, the report stays pending without a canonical claim. The next pass compares it again. A pending report is not evidence of a separate cause.
+If an admission opinion is unavailable or malformed, the report stays pending without a canonical claim. It returns to the queue after one minute, behind other ready reports, without using a repair attempt. A pending report is not evidence of a separate cause.
 
 The runtime enables the built-in timeout synonym group. To bind a maintainer decision to a specific reviewed comment, set `NIGHTCREW_HISTORY_TRACKER` or `NIGHTCREW_HISTORY_VETO` to `repositoryId:number:commentId:revision`. Use the lowercase SHA-256 of the UTF-8 JSON array `[commentId, updatedAt, body]` (decimal ID string, UTC timestamp with milliseconds and original body, no extra whitespace). Edits revoke tracker authority but cannot lift a veto on the same comment ID. Never infer authority from comment text.
 

@@ -60,7 +60,7 @@ export function followerDecision(packet: IssueTriagePacket): TriageDecision {
 
 /** Immutable routing receipts for exact triage revisions, not history findings or effect authority. */
 export function createHistoryAdmission(journal: TriageJournal, repositoryId: string, assertOwned: () => void, opinion: Opinion,
-  readPacket: (row: Case) => IssueTriagePacket | undefined) {
+  readPacket: (row: Case) => IssueTriagePacket | undefined, now: () => number) {
   const { db, scope } = journal;
   db.exec(`CREATE TABLE IF NOT EXISTS issue_history_admission_v1 (
     repo_id TEXT NOT NULL, scope TEXT NOT NULL, case_id TEXT NOT NULL, revision TEXT NOT NULL,
@@ -123,7 +123,14 @@ export function createHistoryAdmission(journal: TriageJournal, repositoryId: str
         if (!takeComparison()) return undefined;
         const comparison = await equivalent(before.subject, candidate, opinion);
         if (comparison === 'unknown') {
-          assertOwned();
+          // Rotate this case behind other pending work without spending the repair retry budget.
+          fenced(() => {
+            if (claim(row)) return;
+            const time = now();
+            db.prepare(`UPDATE issue_triage_v1_case SET due=?,updated=?,reason='history-admission-deferred'
+              WHERE scope=? AND id=? AND revision=? AND generation=? AND state!='done' AND due<=?`)
+              .run(time + 60_000, time, scope, row.id, row.revision, row.generation, time);
+          });
           return undefined;
         }
         if (comparison === 'match') { canonical = candidate.id; break; }

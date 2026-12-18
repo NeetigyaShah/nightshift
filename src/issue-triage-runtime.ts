@@ -84,7 +84,7 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
       return undefined;
     }
     const historyAdmission = triage.history?.review ? createHistoryAdmission(journal, triage.repositoryId, lease.assert,
-      async (role, prompt) => { await ports.assertPolicy?.(); lease.assert(); return opinion(role, prompt); }, readPacket) : undefined;
+      async (role, prompt) => { await ports.assertPolicy?.(); lease.assert(); return opinion(role, prompt); }, readPacket, now) : undefined;
     const reviewHistoryTick = createHistoryFlow({ journal, config: triage, slug, repoPath: config.repos[0]!.path, remote, opinion,
       env, fetcher: ports.fetch, now, assertOwned: lease.assert, assertPolicy: ports.assertPolicy, afterDispatch: ports.afterDispatch });
     const dispatch = createWorkQueue({ eventStore: createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') }), leaseVisibilityMs: ttl });
