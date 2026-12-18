@@ -52,7 +52,7 @@ test('file-backed FTS5 resumes an uncapped backfill and finds older history acro
       ['issue', 'closed', 7], ['pull', 'merged', 88],
     ]);
     assert.deepEqual(index.search(query('Separate symptom', 'Worker.flush')).candidates.map(row => [row.number, row.state]), [[4, 'closed']]);
-    assert.equal(index.search(query('Open PR', 'E_NOISE[1]')).candidates[0]?.state, 'open');
+    assert.deepEqual(index.search(query('Open PR', 'E_NOISE[1]', repo, 89)).candidates.map(row => [row.number, row.state]), [[90, 'open']]);
     assert.ok(!index.search(query('Open PR', 'E_NOISE[1]', repo, 90)).candidates.some(row => row.number === 90));
   } finally {
     db.close();
@@ -71,6 +71,11 @@ test('long originals survive verbatim but only prefixes are searchable; evidence
     const result = index.search(query('Distinct alpha'));
     assert.deepEqual(result.progress.coverage, { indexed: 2, fullyIndexed: 1, clipped: 1 });
     const match = result.candidates[0]!;
+    assert.equal(result.searchableClipped, 1);
+    const excludingSelf = index.search(query('Distinct alpha', '', repo, 6));
+    assert.equal(excludingSelf.searchableClipped, 0);
+    assert.equal(excludingSelf.progress.coverage.clipped, 1);
+    assert.deepEqual(excludingSelf.candidates, []);
     assert.equal(match.number, 6);
     assert.deepEqual(match.clipped, ['title', 'body']);
     assert.deepEqual(index.search(query('hiddentitle hiddenbody')).candidates, []);

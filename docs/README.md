@@ -20,6 +20,8 @@ Run `npm run check` and `npm test` with Node 22.24 or newer: `$LOCALAPPDATA/Nigh
 
 ## Current evidence and next move
 
+- Issue #2 integration builds on PR #16 (`8d93c9d`) with verdicts, admission, regression records and delivery in `ac0bd14`. [History checks](history.md#independent-review-and-delivery) use local fixtures. Keep publication disabled until authorized. Verify Sonar on the combined head; no live acceptance claimed.
+
 - At `2ef805d` the TypeScript control plane has Omega jobs, persistence, nine discovery inputs and guarded publication. Detection is not completed remediation. The bundled Linux broker cannot yet execute the full model repair path. GitHub labels and comments for ordinary triage still need live proof.
 - Arnav's [pilot candidate](https://github.com/NeetigyaShah/nightshift/compare/2ef805d...40a4e4c) adds a no-write single-issue workflow, bounded inspection rounds, restart tests and a separate document-grounded config demo. It is not a live labeling release. Keep the evidence/recovery work; do not require the optional model endpoint or an operational patch worker just to classify an issue.
 - At review, [Sonar](https://sonarcloud.io/project/overview?id=NeetigyaShah_nightshift) reported a failing new-code reliability gate for `2ef805d`; the candidate had no verified passing analysis. Fix actual findings through Tirion and verify the reviewed SHA. No weakening the gate. Vortex entitlement and a production-like confined repair host remain unproven. No qualifying log or demo has been claimed.

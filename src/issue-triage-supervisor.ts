@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { record, utc, type TriageConfig } from './issue-triage-config.ts';
 import { requestJson, TriageFault } from './issue-triage-http.ts';
-import { createTirionIssueWorker, type ConfinedTirionSupervisor } from './issue-triage-tirion.ts';
+import { createTirionIssueWorker, historyOpinion, type ConfinedTirionSupervisor } from './issue-triage-tirion.ts';
 
 const protocol = 'nightcrew-issue-ask-v1';
 const flags = ['freshContext', 'noCheckout', 'noTools', 'noHostSecrets', 'providerOnlyEgress', 'privateEphemeralState', 'enforcedLimits'] as const;
@@ -56,5 +56,13 @@ export function createIssueSupervisor(settings: TriageConfig['worker'], secret: 
       };
     },
   };
-  return { worker: createTirionIssueWorker(supervisor), preflight };
+  const contexts = new Set<string>();
+  async function opinion(role: 'detective' | 'investigator', prompt: string) {
+    const result = await historyOpinion(supervisor, settings.route, role, prompt);
+    if (contexts.has(result.context)) throw rejected();
+    contexts.add(result.context);
+    if (contexts.size > 256) contexts.delete(contexts.values().next().value!);
+    return result.value;
+  }
+  return { worker: createTirionIssueWorker(supervisor), preflight, opinion };
 }

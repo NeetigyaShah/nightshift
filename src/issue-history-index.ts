@@ -29,6 +29,8 @@ export type HistoryIndexCandidate = HistoryIndexRef & Pick<HistoryRecord, 'kind'
 }>;
 export type HistoryIndexSearch = Readonly<{
   progress: HistoryIndexProgress; candidates: readonly HistoryIndexCandidate[];
+  /** Clipped mirror records eligible for this search, excluding the subject. */
+  searchableClipped: number;
   truncated: boolean; queryClipped: boolean; queryTermsLimited: boolean;
 }>;
 
@@ -302,7 +304,9 @@ export function createHistoryIndex(db: DatabaseSync, authorizedRepository: Repos
             if (hit.body_clipped) clipped.push('body');
             return { number: hit.number, kind: hit.kind, state: hit.state, revision: hit.revision, score: hit.score, clipped };
           });
-          return { progress, candidates, truncated: hits.length > candidates.length, queryClipped, queryTermsLimited: limited };
+          const subject = progress.coverage.clipped ? getRecord.get(scope.id, query.subject.number) as Stored | undefined : undefined;
+          const searchableClipped = progress.coverage.clipped - Number(!!(subject?.title_clipped || subject?.body_clipped));
+          return { progress, candidates, searchableClipped, truncated: hits.length > candidates.length, queryClipped, queryTermsLimited: limited };
         });
       },
     };

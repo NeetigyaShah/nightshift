@@ -54,7 +54,6 @@ async function detect(packet: HistoryVerdictPacket, proposal: unknown = claim(pa
   const { services } = fixture(() => proposal);
   const checkpoint = await runHistoryDetective(packet, packet.pair, services);
   assert.equal(checkpoint.status, 'completed');
-  if (checkpoint.status !== 'completed') throw new Error(checkpoint.reason);
   return checkpoint;
 }
 

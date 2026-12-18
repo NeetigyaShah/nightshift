@@ -43,9 +43,9 @@ function find(index: Index, journal: TriageJournal, row: Case, config: TriageHis
     const result = index.search({ repository: packet.repository, subject: packet.issue });
     if (result.progress.position.generation !== generation ||
         (result.progress.status !== 'ready' && result.progress.status !== 'ready-empty')) return noResult();
-    const candidates = result.candidates.filter(c => c.number < row.number).map(({ number, kind, state, revision, clipped }) =>
+    const candidates = result.candidates.map(({ number, kind, state, revision, clipped }) =>
       ({ number, kind, state, revision, clipped }));
-    const limited = result.truncated || result.queryClipped || result.queryTermsLimited || result.progress.coverage.clipped > 0;
+    const limited = result.truncated || result.queryClipped || result.queryTermsLimited || result.searchableClipped > 0;
     return { candidates, outcome: candidates.length ? 'candidates' : limited ? 'inconclusive' : 'no-matches',
       truncated: result.truncated, queryClipped: result.queryClipped, queryTermsLimited: result.queryTermsLimited };
   } catch { return noResult(); }
@@ -130,7 +130,7 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
         }
       }
       if (!index) {
-        const reader = createHistoryIndex(db, repository);
+        const reader = createHistoryIndex(db, repository, { approvedSynonyms: ['timeout'] });
         guard(db, ['issue_history_source_v1_state', 'issue_history_v1_progress'], ['INSERT', 'UPDATE']);
         guard(db, ['issue_history_source_v1_rows', 'issue_history_source_v1_seen', 'issue_history_source_v1_receipts'], ['DELETE']);
         index = reader;

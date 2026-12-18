@@ -6,6 +6,7 @@ import { hashTriage, type TriageHistoryConfig } from './issue-triage-config.ts';
 import type { IssueView } from './issue-triage-intake.ts';
 import type { DetectiveOutcome, IssueTriagePacket, TriageDecision } from './issue-triage.ts';
 import { TriageFault } from './issue-triage-http.ts';
+import type { Finding } from './issue-history-review.ts';
 
 export type EffectRecord = { case_id: string; effect: string; payload: string; status: 'intent' | 'confirmed' | 'held' | 'rejected';
   reason: string; receipt: string | null; attempted: number; updated: number };
@@ -27,8 +28,11 @@ export type CaseHistory = {
   candidates: readonly { number: number; kind: 'issue' | 'pull'; state: 'open' | 'closed' | 'merged'; revision: string;
     clipped: readonly ('title' | 'body')[] }[];
   truncated: boolean; queryClipped: boolean; queryTermsLimited: boolean;
+  review?: { mode: 'report' | 'publish'; finding: Finding; authoritativeUrl?: string; evidenceReasons: string[];
+    discussions?: Record<string, string>; policyDigest?: string; retryAt?: number;
+    effects?: (EffectView & { receipt?: string })[] };
 };
-export const historyBinding = (config: TriageHistoryConfig) => hashTriage(['issue-history-runtime-v1', config]);
+export const historyBinding = ({ review: _review, ...source }: TriageHistoryConfig) => hashTriage(['issue-history-runtime-v1', source]);
 const json = <T>(stored: string | null): T | undefined => stored === null ? undefined : JSON.parse(stored) as T;
 const time = (n: number) => new Date(n).toISOString();
 
@@ -154,14 +158,40 @@ export class TriageJournal {
   }
   historyPending(binding: string, generation: number, limit: number): Case[] {
     return this.db.prepare(`SELECT c.* FROM issue_triage_v1_case c LEFT JOIN issue_history_runtime_v1_case h
-      ON h.case_id=c.id AND h.binding=? AND h.generation=? AND h.revision=c.revision
-      WHERE c.scope=? AND c.state='done' AND c.reviewed IS NOT NULL AND c.packet IS NOT NULL AND h.case_id IS NULL
-      ORDER BY c.updated DESC,c.id LIMIT ?`).all(binding, generation, this.scope, limit) as Case[];
+      ON h.case_id=c.id AND h.binding=? AND h.revision=c.revision
+      WHERE c.scope=? AND c.state='done' AND c.reviewed IS NOT NULL AND c.packet IS NOT NULL
+        AND (h.generation IS NULL OR h.generation!=?)
+      ORDER BY h.generation NULLS FIRST,c.created,c.rowid LIMIT ?`).all(binding, this.scope, generation, limit) as Case[];
   }
   saveCaseHistory(row: Case, binding: string, generation: number, result: CaseHistory): void {
+    const previous = this.caseHistory(row, binding);
+    if (previous?.review && !result.review && hashTriage(previous.candidates) === hashTriage(result.candidates)) {
+      result = { ...result, review: previous.review };
+    }
     this.db.prepare(`INSERT INTO issue_history_runtime_v1_case VALUES(?,?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET
       binding=excluded.binding,generation=excluded.generation,revision=excluded.revision,result=excluded.result`)
       .run(row.id, binding, generation, row.revision, JSON.stringify(result));
+  }
+  caseHistory(row: Case, binding: string, generation?: number): CaseHistory | undefined {
+    const saved = this.db.prepare(`SELECT generation,result FROM issue_history_runtime_v1_case
+      WHERE case_id=? AND binding=? AND revision=?`).get(row.id, binding, row.revision) as
+      { generation: number; result: string } | undefined;
+    return saved && (generation === undefined || generation === saved.generation) ? JSON.parse(saved.result) as CaseHistory : undefined;
+  }
+  historyReviewNext(binding: string, generation: number, mode: 'report' | 'publish', after: number, now: number) {
+    return this.db.prepare(`SELECT c.*,c.rowid AS position FROM issue_triage_v1_case c JOIN issue_history_runtime_v1_case h ON h.case_id=c.id
+      WHERE c.scope=? AND c.state='done' AND c.reason IN ('reviewed','provider-failed','invalid-output','insufficient-evidence','unconfirmed-classification')
+        AND c.reviewed IS NOT NULL AND c.packet IS NOT NULL AND h.binding=? AND h.generation=? AND h.revision=c.revision
+        AND json_extract(h.result,'$.outcome')='candidates' AND json_array_length(h.result,'$.candidates')>0
+        AND coalesce(json_extract(h.result,'$.review.retryAt'),0)<=?
+        AND (json_type(h.result,'$.review.effects') IS NULL OR (?='publish' AND json_extract(h.result,'$.review.mode') IS NOT 'publish'))
+        AND NOT EXISTS (SELECT 1 FROM issue_triage_v1_case n WHERE n.scope=c.scope AND n.number=c.number AND n.rowid>c.rowid)
+      ORDER BY (c.rowid<=?), c.rowid LIMIT 1`).get(this.scope, binding, generation, now, mode, after) as (Case & { position: number }) | undefined;
+  }
+  latestCase(row: Case): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM issue_triage_v1_case WHERE scope=? AND id=? AND generation=? AND state='done'
+      AND rowid=(SELECT MAX(rowid) FROM issue_triage_v1_case WHERE scope=? AND number=?)`)
+      .get(this.scope, row.id, row.generation, this.scope, row.number);
   }
   report(history?: TriageHistoryConfig) {
     const source = this.source();

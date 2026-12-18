@@ -30,6 +30,8 @@ const natural = (v: unknown): v is number => typeof v === 'number' && Number.isS
 const positive = (v: unknown): v is number => natural(v) && v > 0;
 const unsafe = /[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u;
 const text = (v: unknown, max?: number): v is string => typeof v === 'string' && (max === undefined || v.length <= max) && !unsafe.test(v);
+// Permit paired CRLF only in original history bodies; do not normalize offsets or snapshot identity.
+const unsafeOriginalBody = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]|\r(?!\n)/u;
 const line = (v: unknown, max?: number): v is string => text(v, max) && !!v && v.trim() === v && !/[\n\t]/u.test(v);
 const digest = (v: unknown): v is string => typeof v === 'string' && v.length === 64 && /^[a-f0-9]{64}$/u.test(v);
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -75,7 +77,8 @@ function entry(v: Fields): Entry | undefined {
 function record(v: unknown, scope: Repository) {
   if (!object(v) || !positive(v.number)) return;
   const repo = repository(v.repository), category = entry(v);
-  if (!category || repo?.id !== scope.id || repo.slug !== scope.slug || !line(v.title) || !text(v.body)) return;
+  if (!category || repo?.id !== scope.id || repo.slug !== scope.slug || !line(v.title) ||
+      typeof v.body !== 'string' || unsafeOriginalBody.test(v.body)) return;
   return { category, number: v.number, title: v.title, body: v.body };
 }
 
