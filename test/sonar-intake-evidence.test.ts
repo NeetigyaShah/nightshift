@@ -116,3 +116,22 @@ test('backoff defers new pages but does not hide a contradiction in a saved page
   assert.equal(contradicted.reason, 'conflicting-replay');
   assert.equal(completed(advance(contradicted, { kind: 'confirm', current: anchor }, 1006)), undefined);
 });
+
+test('a large accepted inventory can still restore from its own bounded checkpoint', () => {
+  let state = begin(anchor);
+  for (let index = 1; index <= 20; index++) {
+    const findings = Array.from({ length: 500 }, (_, i) => {
+      const key = String(index * 500 + i).padEnd(160, 'x');
+      return { ...row(key), rule: 'r'.repeat(160), impact: 'i'.repeat(160),
+        component: 'c'.repeat(320), path: 'p'.repeat(239) + '.',
+        line: Number.MAX_SAFE_INTEGER };
+    });
+    state = receive(state, { analysisId: anchor.analysisId, index, pageSize: 500, total: 10_000, findings });
+  }
+  assert.equal(state.status, 'confirming');
+  const checkpoint = JSON.stringify(state);
+  assert.ok(checkpoint.length > 12_000_000);
+  const recovered = restore(anchor, checkpoint);
+  assert.equal(recovered.status, 'confirming');
+  assert.equal(completed(confirm(recovered))?.reduce((sum, p) => sum + p.findings.length, 0), 10_000);
+});

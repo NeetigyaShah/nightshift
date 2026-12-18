@@ -327,3 +327,15 @@ test('a reviewed rename preserves comparable coverage without allowing the old p
   f.after.covered.push(path);
   assertRemediationDecision(f, 'hold', 'coverage-incomplete');
 });
+
+test('well-formed route brackets and filename spaces do not invalidate an entire inventory', () => {
+  const f = fixture();
+  const ordinary = 'src/app/[id]/My Page.tsx';
+  const unrelated = finding({ key: 'ordinary-route', path: ordinary, component: 'project:' + ordinary,
+    context: digest('f') });
+  f.before.covered.push(ordinary);
+  f.after.covered.push(ordinary);
+  setFindings(f.before, [finding(), unrelated]);
+  setFindings(f.after, [unrelated]);
+  assertRemediationDecision(f, 'verified', 'finding-disappeared');
+});
