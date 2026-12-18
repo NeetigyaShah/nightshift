@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
+import { prepareStateDirectory, runLogDirectory, stateIO } from './state-path.ts';
 import type { Signal } from './types.ts';
 import type { AgentWorkflowCheckpoint } from '@future-agi/omega-core';
 
@@ -16,22 +17,31 @@ export function signalKey(signal: Signal): string {
 }
 export class Store {
   readonly db: DatabaseSync;
+  private readonly directory: string;
+  private runFile?: number;
   constructor(directory: string) {
-    mkdirSync(directory, { recursive: true });
-    this.db = new DatabaseSync(join(directory, 'cases.sqlite'));
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+    this.directory = prepareStateDirectory(directory);
+    this.db = stateIO(() => new DatabaseSync(join(this.directory, 'cases.sqlite')));
+    try {
+      stateIO(() => this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY, repo TEXT NOT NULL, signal TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', due INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, checkpoint TEXT, updated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS outputs(case_id TEXT NOT NULL, stage TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(case_id,stage));
       CREATE TABLE IF NOT EXISTS ownership(key TEXT PRIMARY KEY, case_id TEXT NOT NULL, token TEXT NOT NULL, expires INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS status(id INTEGER PRIMARY KEY, time TEXT NOT NULL, case_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS status(id INTEGER PRIMARY KEY, time TEXT NOT NULL, case_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);`));
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
-  inbox(signal: Signal): string {
-    const id = signalKey(signal), now = Date.now();
+  inbox(signal: Signal, pilot = false): string {
+    // A pilot owns one GitHub issue in this state directory, not each version of its body.
+    const id = pilot ? `pilot-${createHash('sha256').update(`${signal.repo.toLowerCase()}#${signal.issue}`).digest('hex')}` : signalKey(signal);
+    const now = Date.now();
     this.db.prepare('INSERT OR IGNORE INTO cases(id,repo,signal,due,updated) VALUES(?,?,?,?,?)').run(id, signal.repo, JSON.stringify(signal), now, now);
     return id;
   }
-  pending(): { id: string; repo: string; generation: number; due: number }[] {
-    return this.db.prepare("SELECT id,repo,generation,due FROM cases WHERE status IN ('pending','waiting') AND due<=? ORDER BY due").all(Date.now()) as unknown as { id: string; repo: string; generation: number; due: number }[];
+  pending(pilot = false): { id: string; repo: string; generation: number; due: number }[] {
+    return this.db.prepare("SELECT id,repo,generation,due FROM cases WHERE status IN ('pending','waiting') AND due<=? AND (id LIKE 'pilot-%')=? ORDER BY due").all(Date.now(), Number(pilot)) as unknown as { id: string; repo: string; generation: number; due: number }[];
   }
   state(id: string): { status: string; due: number; generation: number } | undefined {
     return this.db.prepare('SELECT status,due,generation FROM cases WHERE id=?').get(id) as { status: string; due: number; generation: number } | undefined;
@@ -76,14 +86,35 @@ export class Store {
     };
     return { assert, renew: () => { assert(); this.db.prepare('UPDATE ownership SET expires=? WHERE key=? AND token=?').run(Date.now() + ttl, key, token); }, release: () => { this.db.prepare('DELETE FROM ownership WHERE key=? AND token=?').run(key, token); } };
   }
+  startRun(): void {
+    stateIO(() => {
+      const directory = runLogDirectory(this.directory);
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      runLogDirectory(this.directory);
+      if (this.runFile !== undefined) closeSync(this.runFile);
+      this.runFile = undefined;
+      // Exclusive creation refuses an existing entry, including a dangling link.
+      // Keep the descriptor so a later replacement cannot redirect an append.
+      this.runFile = openSync(join(directory, `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}.jsonl`), 'ax', 0o600);
+    });
+  }
   log(event: string, detail: unknown, id?: string): void {
     const time = new Date().toISOString();
     const safe = redact(detail);
     this.db.prepare('INSERT INTO status(time,case_id,event,detail) VALUES(?,?,?,?)').run(time, id ?? null, event, safe);
-    console.log(JSON.stringify({ time, event, caseId: id, detail: JSON.parse(safe) }));
+    const entry = JSON.stringify({ time, event, caseId: id, detail: JSON.parse(safe) });
+    const runFile = this.runFile;
+    if (runFile !== undefined) stateIO(() => appendFileSync(runFile, `${entry}\n`));
+    console.log(entry);
   }
   report(): unknown[] {
     return this.db.prepare('SELECT time,case_id,event,detail FROM status ORDER BY id DESC LIMIT 500').all();
   }
-  close(): void { this.db.close(); }
+  close(): void {
+    const runFile = this.runFile;
+    this.runFile = undefined;
+    try {
+      if (runFile !== undefined) stateIO(() => closeSync(runFile));
+    } finally { this.db.close(); }
+  }
 }

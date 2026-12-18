@@ -1,0 +1,4 @@
+{
+  "desired": { "service": { "retries": 3 } },
+  "actual": { "service": { "retries": 1 } }
+}

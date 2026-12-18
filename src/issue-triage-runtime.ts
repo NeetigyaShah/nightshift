@@ -1,0 +1,233 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { AgentWorkflowRunner, OmegaRuntime, ToolRegistry, createWorkQueue, createWorkQueueSqliteEventStore, defineWorkflow,
+  inputStep, outputStep, tool, toolStep, type AgentWorkflowStreamEvent, type WorkQueue } from '@future-agi/omega-core';
+import type { Config } from './types.ts';
+import { hashTriage, triageScope, validateTriageConfig } from './issue-triage-config.ts';
+import { createIssueGitHub } from './issue-triage-github.ts';
+import { createIssueSupervisor } from './issue-triage-supervisor.ts';
+import { TriageFault } from './issue-triage-http.ts';
+import { checkLabelPolicy, decodeIssue, freezeIssue, readPinnedExcerpts, type IssueView } from './issue-triage-intake.ts';
+import { createIssueSweep, readIssueSweep } from './issue-triage-sweep.ts';
+import { TriageJournal, type Case, type EffectView } from './issue-triage-journal.ts';
+import { runDetective, runInvestigator } from './issue-triage.ts';
+import { applyIssueTriage } from './issue-triage-effects.ts';
+
+/** In-process fixture seams, not operator configuration. CLI uses live transports only. */
+export type TriagePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; now?: () => number; fixtureState?: boolean;
+  assertPolicy?: () => Promise<void>; afterDispatch?: (number: number, effect: string) => void };
+const ttl = 120_000;
+const maxRetries = 3;
+const stages = ['detective', 'investigator', 'effects'] as const;
+const graph = defineWorkflow({ id: 'nightcrew-issue-triage-v1', name: 'NightCrew issue triage',
+  steps: [inputStep(), ...stages.map(stage => toolStep(stage, stage, { arguments: {} })), outputStep('final', { inputFrom: 'nodes.effects.content' })],
+}).workflow;
+const safeReason = (error: unknown, fallback: string) => error instanceof TriageFault ? error.reason : fallback;
+
+export function triageReport(config: Config, fixtureState = false) {
+  const triage = validateTriageConfig(config);
+  const journal = new TriageJournal(config.stateDir, triageScope(config, triage), fixtureState);
+  try { return journal.report(); } finally { journal.close(); }
+}
+
+export async function runIssueTriage(config: Config, once: boolean, ports: TriagePorts = {}): Promise<void> {
+  const triage = validateTriageConfig(config);
+  const slug = config.repos[0]!.slug, scope = triageScope(config, triage), now = ports.now ?? Date.now;
+  const env = ports.env ?? process.env;
+  const journal = new TriageJournal(config.stateDir, scope, ports.fixtureState);
+  let queue: WorkQueue | undefined;
+  let runnerLease: ReturnType<typeof journal.store.claim>;
+  let runnerHeartbeat: ReturnType<typeof setInterval> | undefined;
+  try {
+    const workerId = randomUUID(), kind = `issue-triage-v1:${scope}`;
+    runnerLease = journal.store.claim(`issue-triage-v1:repository:${triage.repositoryId}`, workerId, ttl);
+    if (!runnerLease) throw new TriageFault('another-triage-runner-owns-target');
+    const lease = runnerLease;
+    runnerHeartbeat = setInterval(() => { try { lease.renew(); } catch { /* Every durable transition checks the fence. */ } }, ttl / 3);
+    journal.store.startRun();
+    const admission = await (async () => {
+      try {
+        const remote = createIssueGitHub(slug, triage, env.NIGHTCREW_TRIAGE_APP_KEY, ports.fetch);
+        const service = createIssueSupervisor(triage.worker, env.NIGHTCREW_TRIAGE_WORKER_TOKEN, ports.fetch);
+        await remote.preflight();
+        await checkLabelPolicy(remote, triage);
+        await service.preflight();
+        const excerpts = await readPinnedExcerpts(remote, triage);
+        lease.assert();
+        journal.store.log('triage.preflight', { repository: slug, status: 'ready', labels: triage.effects.labels, replies: triage.effects.reply });
+        return { remote, worker: service.worker, excerpts };
+      } catch (error) {
+        lease.assert();
+        const reason = safeReason(error, 'triage-preflight-unavailable');
+        const source = journal.source();
+        journal.sourceStatus(source?.watermark ?? triage.startAt, now(), source?.failures ?? 0, reason, now());
+        journal.store.log('triage.preflight', { repository: slug, status: 'blocked', reason });
+        throw new TriageFault(reason);
+      }
+    })();
+    const { remote, worker, excerpts } = admission;
+    const dispatch = createWorkQueue({ eventStore: createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') }), leaseVisibilityMs: ttl });
+    queue = dispatch;
+    const sweep = createIssueSweep(journal);
+    const freeze = (issue: IssueView) => ({ issue, packet: freezeIssue(issue, slug, triage, excerpts) });
+    async function poll(): Promise<string | undefined> {
+      const t = now(), source = journal.source();
+      if (source && source.due > t) return;
+      const previous = source?.watermark ?? triage.startAt;
+      try {
+        const batch = await readIssueSweep(remote.issuePage, sweep.load(), triage.startAt, previous, t);
+        const entries = batch.rows.flatMap(raw => {
+          const view = decodeIssue(raw, slug, triage);
+          return view && !view.bot && view.updatedAt >= triage.startAt ? [freeze(view)] : [];
+        });
+        journal.admitPoll(entries, batch.watermark, now(), () => lease.assert(), () => sweep.save(batch.cursor));
+      } catch (error) {
+        lease.assert();
+        const failures = Math.min(6, (source?.failures ?? 0) + 1);
+        const reason = safeReason(error, 'source-unavailable');
+        const wait = Math.max(error instanceof TriageFault ? error.delayMs ?? 0 : 0, Math.min(300_000, 5_000 * 2 ** failures));
+        journal.sourceStatus(previous, now() + wait, failures, reason, now());
+        journal.store.log('triage.source.deferred', { repository: slug, reason, failures, retryAt: new Date(now() + wait).toISOString() });
+        return error instanceof TriageFault && error.delayMs === undefined ? reason : undefined;
+      }
+    }
+    let interrupted = false;
+    async function execute(row: Case, assertQueue: () => void): Promise<void> {
+      const owner = journal.store.claim(`issue-triage-v1:issue:${triage.repositoryId}:${row.number}`, row.id, ttl);
+      if (!owner) throw new TriageFault('issue-lease-busy');
+      const assertOwned = () => {
+        lease.assert(); assertQueue(); owner.assert();
+        const current = journal.case(row.id);
+        if (!current || current.generation !== row.generation || current.state === 'done') throw new TriageFault('case-fence-lost');
+      };
+      const timer = setInterval(() => { try { owner.renew(); } catch { /* Fenced below. */ } }, ttl / 3);
+      let deferred: TriageFault | undefined;
+      const requestRetry = (fault: TriageFault) => {
+        deferred = fault;
+        throw new TriageFault('case-deferred');
+      };
+      try {
+        const packet = journal.packet(row);
+        if (!packet || packet.issue.revision !== row.revision || packet.issue.number !== row.number || packet.repository.id !== triage.repositoryId ||
+          packet.repository.slug !== slug || packet.commit !== triage.commit || packet.providerRoute !== triage.worker.route ||
+          hashTriage(packet.policy) !== hashTriage({ version: triage.policy.version, labels: triage.policy.labels, allowReply: triage.policy.allowReply })) {
+          throw new TriageFault('frozen-packet-mismatch');
+        }
+        const previous = journal.checkpoint(row);
+        if (previous || row.detective || row.reviewed) { assertOwned(); journal.resumed(row); }
+        const registry = new ToolRegistry();
+        const steps = {
+          async detective() {
+            if (!journal.case(row.id)?.detective) {
+              const result = await runDetective(packet, worker);
+              assertOwned();
+              if (result.status === 'blocked' && result.reason === 'provider-failed' && row.retries < maxRetries) requestRetry(new TriageFault(result.reason, 15_000));
+              journal.save(row, 'detective', result);
+            }
+          },
+          async investigator() {
+            const stored = journal.case(row.id)!;
+            if (!stored.reviewed) {
+              const result = await runInvestigator(packet, journal.detective(stored), worker);
+              assertOwned();
+              if (result.abstention === 'provider-failed' && row.retries < maxRetries) requestRetry(new TriageFault(result.abstention, 15_000));
+              journal.save(row, 'reviewed', result);
+            }
+          },
+          async effects() {
+            const stored = journal.case(row.id)!;
+            if (stored.delivery) return;
+            const decision = journal.reviewed(stored);
+            if (!decision) throw new TriageFault('missing-reviewed-decision');
+            let results: EffectView[];
+            try {
+              results = await applyIssueTriage(decision, { journal, row, remote, config: triage, slug, now, assertOwned,
+                assertPolicy: ports.assertPolicy, observe: view => { assertOwned(); journal.admit(freeze(view), now()); },
+                afterDispatch: ports.afterDispatch ? (number, effect) => {
+                  try { ports.afterDispatch!(number, effect); }
+                  catch { interrupted = true; throw new TriageFault('fixture-interrupted'); }
+                } : undefined,
+              });
+            } catch (error) {
+              if (!(error instanceof TriageFault) || error.delayMs === undefined) throw error;
+              if (row.retries < maxRetries) requestRetry(error);
+              results = [{ effect: 'publication', status: 'held', reason: 'effect-retry-exhausted' }];
+            }
+            assertOwned();
+            journal.save(row, 'delivery', results);
+          },
+        };
+        for (const stage of stages) registry.register(tool({ name: stage, description: `Run fenced triage ${stage}`, inputSchema: {},
+          execute: async () => { assertOwned(); await steps[stage](); return { completed: true }; } }));
+        const runner = new AgentWorkflowRunner({ runtime: new OmegaRuntime({ tools: registry }), onEvent: async (event: AgentWorkflowStreamEvent) => {
+          if (event.kind !== 'workflow.checkpointed' || !event.checkpoint || event.checkpoint.phase === 'failed') return;
+          assertOwned(); journal.save(row, 'checkpoint', event.checkpoint);
+        } });
+        const input = { caseId: row.id };
+        const result = previous?.phase === 'finished' ? undefined : previous
+          ? await runner.resume(graph, { input }, { checkpoint: previous }) : await runner.run(graph, { input });
+        assertOwned();
+        if (interrupted) return;
+        if (deferred) {
+          journal.settle(row, now(), deferred.reason, Math.max(deferred.delayMs ?? 0, 15_000 * 2 ** row.retries));
+          return;
+        }
+        const saved = journal.case(row.id)!;
+        if ((result && result.status !== 'succeeded') || !saved.delivery || !saved.reviewed) throw new TriageFault('workflow-blocked');
+        const effects = JSON.parse(saved.delivery) as EffectView[];
+        journal.settle(row, now(), effects.some(effect => effect.status === 'stale') ? 'stale-revision' :
+          effects.some(effect => effect.status === 'held') ? 'effect-held' : journal.reviewed(saved)?.abstention ?? 'reviewed');
+        journal.store.log('triage.case.finished', { issue: row.url, revision: row.revision, status: journal.case(row.id)?.reason }, row.id);
+      } catch (error) {
+        if (interrupted) return;
+        assertOwned();
+        if (deferred) journal.settle(row, now(), deferred.reason, Math.max(deferred.delayMs ?? 0, 15_000 * 2 ** row.retries));
+        else journal.settle(row, now(), safeReason(error, 'workflow-blocked'));
+      } finally { clearInterval(timer); owner.release(); }
+    }
+
+    async function consume() {
+      while (!interrupted) {
+        const work = dispatch.lease(workerId, { kind });
+        if (!work) return;
+        let expiry = work.item.leaseExpiresAt ?? 0;
+        let alive = true;
+        const assertQueue = () => { if (!alive || Date.now() >= expiry) throw new TriageFault('queue-fence-lost'); };
+        const timer = setInterval(() => {
+          try { assertQueue(); expiry = dispatch.renewLease(work.leaseId).leaseExpiresAt ?? 0; }
+          catch { alive = false; }
+        }, ttl / 3);
+        try {
+          const { id, generation } = work.item.payload;
+          const row = typeof id === 'string' ? journal.case(id) : undefined;
+          if (row && row.state !== 'done' && row.generation === generation && row.due <= now()) await execute(row, assertQueue);
+          assertQueue();
+          if (interrupted) dispatch.defer(work.leaseId, 'fixture interruption');
+          else dispatch.complete(work.leaseId);
+        } catch {
+          try { assertQueue(); dispatch.fail(work.leaseId, 'triage lease interrupted', { retryInMs: 1_000 }); } catch { /* Expired lease stays fenced. */ }
+        } finally { clearInterval(timer); }
+      }
+    }
+    do {
+      lease.assert();
+      const fault = await poll();
+      dispatch.expireLeases();
+      const dead = new Set(dispatch.listDead().filter(job => job.kind === kind).map(job => job.idempotencyKey));
+      for (const item of journal.pending(now())) {
+        lease.assert();
+        const key = `${item.id}:${item.generation}`;
+        if (dead.has(key)) journal.settle(journal.case(item.id)!, now(), 'queue-recovery-limit');
+        else dispatch.enqueue({ idempotencyKey: key, kind, maxAttempts: 4, payload: item });
+      }
+      await Promise.all(Array.from({ length: config.concurrency ?? 2 }, () => consume()));
+      if (interrupted) throw new TriageFault('fixture-interrupted');
+      if (once && fault) throw new TriageFault(fault);
+      if (!once) await delay(config.intervalMs ?? 60_000);
+    } while (!once);
+  } finally {
+    clearInterval(runnerHeartbeat);
+    try { runnerLease?.release(); } finally { try { queue?.close?.(); } finally { journal.close(); } }
+  }
+}

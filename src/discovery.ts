@@ -16,9 +16,14 @@ function clean(v: unknown, max = 3000): string {
     .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/g, 'https://[redacted]@')
     .replace(/[\u0000-\u0008\u000b-\u001f]/g, '').slice(0, max);
 }
+// Preserve the existing UTF-16 order: locale-dependent ordering would change persisted delivery IDs.
+function compareKeys(left: string, right: string): number {
+  if (left < right) return -1;
+  return left > right ? 1 : 0;
+}
 function canonical(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
-  if (object(v)) return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
+  if (object(v)) return `{${Object.keys(v).sort(compareKeys).map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
   return JSON.stringify(v) ?? 'null';
 }
 const hash = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex').slice(0, 24);
@@ -71,9 +76,12 @@ const bot = (row: Obj) => row.user?.type === 'Bot' || /\[bot\]$/i.test(text(row.
 function url(value: unknown): string | undefined {
   try { const u = new URL(text(value)); return u.protocol === 'https:' && !u.username && !u.password ? u.toString() : undefined; } catch { return undefined; }
 }
-async function issues(repo: RepoConfig): Promise<Signal[]> {
-  const rows = await pages(repo, 'issues?state=open&sort=updated&direction=desc');
-  return rows.filter(r => !r.pull_request && !bot(r)).map(r => signal(repo, 'issue', String(r.number), [r.updated_at, r.title, r.body], r.title, text(r.body), [`GitHub issue #${r.number}; updated ${r.updated_at}`, clean(r.body)], { issue: r.number, url: url(r.html_url) }));
+async function issues(repo: RepoConfig, selected?: number): Promise<Signal[]> {
+  const rows = selected === undefined
+    ? await pages(repo, 'issues?state=open&sort=updated&direction=desc')
+    : [object(await gh(repo, `repos/${repo.slug}/issues/${selected}`))];
+  return rows.filter(r => (selected === undefined || (r.number === selected && r.state === 'open')) && !r.pull_request && !bot(r))
+    .map(r => signal(repo, 'issue', String(r.number), [r.updated_at, r.title, r.body], r.title, text(r.body), [`GitHub issue #${r.number}; updated ${r.updated_at}`, clean(r.body)], { issue: r.number, url: url(r.html_url) }));
 }
 async function sonar(config: Config, repo: RepoConfig): Promise<Signal[]> {
   if (!repo.sonarProject || !config.sonarUrl) throw new Error('Sonar requires sonarProject and trusted sonarUrl');
@@ -163,26 +171,32 @@ async function events(repo: RepoConfig, kind: 'incident' | 'alert'): Promise<Sig
   });
 }
 
-async function configuration(repo: RepoConfig): Promise<Signal[]> {
+export async function configuration(repo: RepoConfig, includeLocalScalars = false): Promise<Signal[]> {
   if (!repo.feeds?.config) throw new Error('Configure feeds.config as an operator-owned JSON snapshot');
   const snapshot: unknown = JSON.parse(await readFeed(repo.feeds.config));
   if (!object(snapshot) || !object(snapshot.desired) || !object(snapshot.actual)) throw new Error('Config snapshot requires desired and actual JSON objects');
-  const changes: { path: string; operation: string; fingerprint: string }[] = [];
+  const changes: { path: string; operation: string; fingerprint: string; values?: { desired: number | boolean; actual: number | boolean } }[] = [];
+  const safeScalar = (value: unknown): value is number | boolean => typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
   const walk = (desired: any, actual: any, path: string, depth: number, hasDesired = true, hasActual = true): void => {
     if (depth > 24 || changes.length >= 200) throw new Error('Config snapshot exceeds depth 24 or 200 changed paths; narrow snapshot');
     if (hasDesired === hasActual && canonical(desired) === canonical(actual)) return;
     if (hasDesired && hasActual && object(desired) && object(actual)) {
-      for (const key of [...new Set([...Object.keys(desired), ...Object.keys(actual)])].sort()) {
+      for (const key of [...new Set([...Object.keys(desired), ...Object.keys(actual)])].sort(compareKeys)) {
         if (/\r|\n|\0/.test(key) || key.length > 120) throw new Error('Snapshot contains unsupported config path keys');
         // Secret-bearing subtrees are represented only by their safe parent path.
         if (/secret|password|token|credential|private.?key/i.test(key)) {
           if (canonical(desired[key]) !== canonical(actual[key])) changes.push({ path: `${path}/[sensitive-field]`, operation: 'review sensitive configuration difference', fingerprint: 'sensitive-difference' });
         } else walk(desired[key], actual[key], `${path}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, depth + 1, Object.hasOwn(desired, key), Object.hasOwn(actual, key));
       }
-    } else changes.push({ path: path || '/', operation: !hasActual ? 'missing actual setting' : !hasDesired ? 'unexpected actual setting' : 'value differs', fingerprint: hash([hasDesired, hasActual, desired, actual]) });
+    } else {
+      const values = includeLocalScalars && safeScalar(desired) && safeScalar(actual) ? { desired, actual } : undefined;
+      changes.push({ path: path || '/', operation: !hasActual ? 'missing actual setting' : !hasDesired ? 'unexpected actual setting' : 'value differs', fingerprint: hash([hasDesired, hasActual, desired, actual]), ...(values && { values }) });
+    }
   };
   walk(snapshot.desired, snapshot.actual, '', 0);
-  return changes.map(c => signal(repo, 'config', c.path, c, `Configuration drift at ${c.path}`, 'Operator snapshot comparison only; no infrastructure changes performed and no raw values retained.', [`JSON Pointer ${c.path}: ${c.operation}`], { data: { path: c.path, operation: c.operation } }));
+  return changes.map(({ values, ...change }) => signal(repo, 'config', change.path, change, `Configuration drift at ${change.path}`,
+    values ? 'Operator snapshot comparison only; locally opted-in numeric or boolean values.' : 'Operator snapshot comparison only; no infrastructure changes performed and no raw values retained.',
+    [`JSON Pointer ${change.path}: ${change.operation}`], { data: { path: change.path, operation: change.operation, ...values } }));
 }
 
 async function pulls(repo: RepoConfig): Promise<Signal[]> {
@@ -244,6 +258,11 @@ async function docs(repo: RepoConfig): Promise<Signal[]> {
 export async function discover(config: Config, repo: RepoConfig): Promise<{ signals: Signal[]; errors: { kind: Kind; message: string }[] }> {
   const signals: Signal[] = []; const errors: { kind: Kind; message: string }[] = [];
   try { validate(repo); } catch { return { signals, errors: [{ kind: 'config', message: 'Invalid repository slug or absolute checkout path' }] }; }
+  if (config.pilot) {
+    if (repo.slug.toLowerCase() !== config.pilot.repo.toLowerCase()) return { signals, errors };
+    try { return { signals: await issues(repo, config.pilot.issue), errors }; }
+    catch { return { signals, errors: [{ kind: 'issue', message: 'Pilot issue read failed; check GitHub read access and the selected repository and issue' }] }; }
+  }
   const defaults: Kind[] = ['issue'];
   if (repo.sonarProject) defaults.push('sonar');
   if (repo.flake) defaults.push('flaky');

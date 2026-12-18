@@ -1,5 +1,5 @@
 {
-  "stateDir": "/REPLACE_WITH_YOUR_OWN_ABSOLUTE_PATH/nightcrew-state",
+  "stateDir": "nightcrew-state",
   "repos": [
     {
       "slug": "NeetigyaShah/nightshift",
