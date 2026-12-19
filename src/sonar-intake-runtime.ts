@@ -40,6 +40,8 @@ type Scope = ReturnType<typeof validateSonarIntakeConfig>;
 type Anchor = NonNullable<IntakeState['anchor']>;
 const pageSize = 100;
 const eligibleImpacts = ['CODE_SMELL', 'MAINTAINABILITY', 'CODE_SMELL:MAINTAINABILITY'];
+// Keep the existing checkpoint fingerprint order independent of provider order and locale.
+const impactOrder = ['MAINTAINABILITY', 'RELIABILITY', 'SECURITY'];
 
 async function readBody(response: Response, max: number): Promise<string> {
   if (!response.body || Number(response.headers.get('content-length')) > max) {
@@ -146,12 +148,13 @@ function client(scope: Scope, ports: SonarIntakePorts) {
         if (row.impacts !== undefined) {
           if (!Array.isArray(row.impacts) || row.impacts.length > 3) return invalid();
           for (const i of row.impacts as unknown[]) {
-            if (!object(i) || !token(i.softwareQuality) || !['MAINTAINABILITY', 'RELIABILITY', 'SECURITY'].includes(i.softwareQuality) ||
+            if (!object(i) || !token(i.softwareQuality) || !impactOrder.includes(i.softwareQuality) ||
                 !token(i.severity) || impacts.has(i.softwareQuality)) return invalid();
             impacts.set(i.softwareQuality, i.severity);
           }
         }
-        const impact = [type, ...[...impacts.keys()].sort()].filter(Boolean).join(':');
+        const qualities = impactOrder.filter(quality => impacts.has(quality));
+        const impact = [type, ...qualities].filter(Boolean).join(':');
         if (!impact || (row.severity !== undefined && !token(row.severity))) return invalid();
         const status = normalizeStatus(row);
         let context: string | null = null;
@@ -167,7 +170,7 @@ function client(scope: Scope, ports: SonarIntakePorts) {
         }
         const version = digest([row.key, row.rule, impact, component, file, line, context, status,
           row.status ?? null, row.issueStatus ?? null, row.resolution ?? null, row.severity ?? null,
-          [...impacts.entries()].sort(), new Date(row.updateDate).toISOString()]);
+          qualities.map(quality => [quality, impacts.get(quality)]), new Date(row.updateDate).toISOString()]);
         findings.push({ key: row.key, rule: row.rule, impact, component, path: file, line, context, status, version,
           ref: `sha256:${digest([anchor, version])}` });
       }
