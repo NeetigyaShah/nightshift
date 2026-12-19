@@ -24,8 +24,19 @@ Top-level `version` is `nightcrew-evidence-handoff-v1`:
 
 The [CLI regression fixture](../test/evidence-handoff.test.ts) shows a complete packet for a fictional count bug. The receipt projection is an explicit input contract; existing triage and pilot reports are not equivalent to this packet, and no automatic producer is installed by this change.
 
+## Run a read-only Sonar intake
+
+Use a separate private NightCrew state directory and one authorized checkout outside it. Set `sonarUrl` to the trusted HTTPS Sonar instance, set the repository's `sonarProject`, and pre-provision a read-only `SONAR_TOKEN`. Set `publish: false` and `sonarIntake` to an object with `branch`, the exact `baselineSha`, one operator-reviewed maintainability `rule`, and its repository-relative `path`. Do not set `triage`, `pilot`, or the generic discovery sources in this configuration.
+
+`npm run nightcrew -- run --config PATH --once` saves at most one page or performs the final confirmation and exact finding recheck. `npm run nightcrew -- report --config PATH` shows saved coverage, selection or hold, without credentials, source lines or issue text. Restart with the same configuration and state directory; the selection is refreshed without rereading successful pages. If the pinned analysis changes, review the new baseline rather than reusing the old scope. The page journal stores normalized evidence only.
+
+The selected finding is a lead, not a canonical case or repair approval. A morning report is the last saved observation, not an authorization to act on it later. This configuration never starts Tirion or the publisher.
+
 ## Remaining live acceptance
 
-A separate trusted adapter would need to make real receipt provenance independently verifiable. Existing triage and pilot lanes still run separately. No repair dispatch, journal linkage, authenticated Sonar scan, publication, live crash recovery, or six-hour run is claimed by this offline check. Existing approval and quality gates remain unchanged.
+- **Admission:** independently establish the same cause from current GitHub and Sonar evidence, then compare and attach the finding under the existing triage journal's canonical-case fence. Do not create a second repair identity from the Sonar finding key.
+- **Repair and publication blocker:** Issue #3's bundled worker is limited to the no-write pilot (`src/repair.ts`), and the guarded publisher rejects that pilot (`src/publisher.ts`). Keep publication disabled until the authorized handoff can carry the exact independently verified candidate.
+- **Candidate scan:** acquire trusted exact-candidate receipts and require both `finding-disappeared` and the unchanged green gate before any PR. Record the analysis and any hold in the canonical report. Do not treat the read-only intake inventory as candidate proof.
+- **Issue #5:** on an authorized disposable repo, verify the API contract and scoped read access, positive and refused cases, and recovery after GitHub accepts a PR but before its receipt is durable. Run the separate crash drill and uninterrupted qualification; fixture results are not live evidence.
 
 See Omega's [workflow execution](https://docs.futureagi.com/docs/omega/concepts/workflow-execution) and [workflow options](https://docs.futureagi.com/docs/omega/orchestration/workflows-options) for edge conditions, checkpoints and runners. This implementation uses the repository's pinned `@future-agi/omega-core` API.
