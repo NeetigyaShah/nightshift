@@ -15,6 +15,9 @@ export function redact(value: unknown): string {
 export function signalKey(signal: Signal): string {
   return createHash('sha256').update(JSON.stringify([signal.repo.toLowerCase(), signal.kind, signal.id, signal.title, signal.detail, signal.base, signal.data])).digest('hex');
 }
+export function pilotCaseId(repo: string, issue: number | undefined): string {
+  return `pilot-${createHash('sha256').update(`${repo.toLowerCase()}#${issue}`).digest('hex')}`;
+}
 export class Store {
   readonly db: DatabaseSync;
   private readonly directory: string;
@@ -49,7 +52,7 @@ export class Store {
   }
   inbox(signal: Signal, pilot = false): string {
     // A pilot owns one GitHub issue in this state directory, not each version of its body.
-    const id = pilot ? `pilot-${createHash('sha256').update(`${signal.repo.toLowerCase()}#${signal.issue}`).digest('hex')}` : signalKey(signal);
+    const id = pilot ? pilotCaseId(signal.repo, signal.issue) : signalKey(signal);
     const now = Date.now();
     this.db.prepare('INSERT OR IGNORE INTO cases(id,repo,signal,due,updated) VALUES(?,?,?,?,?)').run(id, signal.repo, JSON.stringify(signal), now, now);
     return id;
