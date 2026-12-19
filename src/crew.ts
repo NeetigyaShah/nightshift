@@ -10,6 +10,7 @@ import { pilotWorkflow, repairRounds } from './pilot.ts';
 import { publish } from './publisher.ts';
 import { Store } from './store.ts';
 import { runIssueTriage, type TriagePorts } from './issue-triage-runtime.ts';
+import { runSonarIntake, type SonarIntakePorts } from './sonar-intake-runtime.ts';
 import type { Assessment, Config, History, PublishResult, Repair, RepoConfig, Signal, Verification } from './types.ts';
 
 export const defaultServices = { discover, history, assess, repair, verify, publish, preflightPilot };
@@ -91,7 +92,8 @@ function assessment(value: Assessment): Assessment {
   if (value.canonicalIssue !== undefined && (!Number.isSafeInteger(value.canonicalIssue) || value.canonicalIssue <= 0)) throw new Error('Invalid canonical issue');
   return value;
 }
-export async function run(config: Config, options: { once?: boolean; services?: Services; store?: Store; queue?: WorkQueue; triagePorts?: TriagePorts } = {}): Promise<void> {
+export async function run(config: Config, options: { once?: boolean; services?: Services; store?: Store; queue?: WorkQueue; triagePorts?: TriagePorts; sonarIntakePorts?: SonarIntakePorts } = {}): Promise<void> {
+  if (config.sonarIntake !== undefined) return runSonarIntake(config, options.once === true, options.sonarIntakePorts);
   if (config.triage !== undefined) return runIssueTriage(config, options.once === true, options.triagePorts);
   const services = options.services ?? defaultServices;
   const pilot = config.pilot;
