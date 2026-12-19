@@ -30,11 +30,25 @@ export class Store {
       CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY, repo TEXT NOT NULL, signal TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', due INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, checkpoint TEXT, updated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS outputs(case_id TEXT NOT NULL, stage TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(case_id,stage));
       CREATE TABLE IF NOT EXISTS ownership(key TEXT PRIMARY KEY, case_id TEXT NOT NULL, token TEXT NOT NULL, expires INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS status(id INTEGER PRIMARY KEY, time TEXT NOT NULL, case_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);`));
+      CREATE TABLE IF NOT EXISTS status(id INTEGER PRIMARY KEY, time TEXT NOT NULL, case_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS sonar_intake(scope TEXT PRIMARY KEY, generation INTEGER NOT NULL, checkpoint TEXT, report TEXT NOT NULL);`));
     } catch (error) {
       this.db.close();
       throw error;
     }
+  }
+  sonarIntake<T>(scope: string): { generation: number; checkpoint: string | null; report: T } | undefined {
+    const row = this.db.prepare('SELECT generation, checkpoint, report FROM sonar_intake WHERE scope=?').get(scope);
+    return row && { generation: Number(row.generation), checkpoint: row.checkpoint as string | null, report: JSON.parse(String(row.report)) as T };
+  }
+  saveSonarIntake(scope: string, generation: number | undefined, checkpoint: string | null, report: unknown): boolean {
+    // Each page lives in the typed checkpoint. Replace it and its report together;
+    // no delayed fetch may commit over a concurrent tick on the same predecessor.
+    const json = JSON.stringify(report);
+    return !!(generation === undefined
+      ? this.db.prepare('INSERT OR IGNORE INTO sonar_intake VALUES(?,1,?,?)').run(scope, checkpoint, json)
+      : this.db.prepare('UPDATE sonar_intake SET generation=generation+1, checkpoint=?, report=? WHERE scope=? AND generation=?')
+        .run(checkpoint, json, scope, generation)).changes;
   }
   inbox(signal: Signal, pilot = false): string {
     // A pilot owns one GitHub issue in this state directory, not each version of its body.

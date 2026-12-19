@@ -1,0 +1,255 @@
+import { createHash } from 'node:crypto';
+import { advanceSonarInventory as advance, beginSonarInventory as begin, restoreSonarInventory as restore,
+  selectSonarFinding, type IntakeState } from './sonar-intake-evidence.ts';
+import type { Finding } from './sonar-remediation-evidence.ts';
+import { Store } from './store.ts';
+import type { Config } from './types.ts';
+
+export type SonarIntakePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; fixtureState?: boolean };
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/u.test(v);
+const sha = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{40}$/u.test(v) && !/^0+$/u.test(v);
+const path = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max &&
+  v.split('/').every(p => /^[A-Za-z0-9_.-]+$/u.test(p) && !['.', '..', '.git'].includes(p.toLowerCase()));
+const digest = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
+class Fault extends Error {
+  readonly status: number;
+  constructor(reason: string, status = 0) { super(reason); this.status = status; }
+}
+const invalid = (): never => { throw new Fault('provider-evidence-invalid'); };
+export function validateSonarIntakeConfig(config: Config) {
+  const mode = config.sonarIntake;
+  const repo = config.repos[0];
+  const base = typeof config.sonarUrl === 'string' ? URL.parse(config.sonarUrl) : null;
+  if (!object(mode) || Object.keys(mode).some(k => !['branch', 'baselineSha', 'rule', 'path'].includes(k)) ||
+      !path(mode.branch, 160) || !path(mode.path, 240) || !sha(mode.baselineSha) || !token(mode.rule) ||
+      !/^[\w.-]+:[\w.-]+$/u.test(mode.rule) || /security/i.test(mode.rule.split(':')[0]!) ||
+      config.publish === true || config.pilot !== undefined || config.triage !== undefined ||
+      Object.keys(config).some(k => !['sonarIntake', 'repos', 'stateDir', 'publish', 'intervalMs', 'sonarUrl'].includes(k)) ||
+      config.repos.length !== 1 || !repo || !path(repo.slug, 160) || repo.slug.split('/').length !== 2 || !token(repo.sonarProject) ||
+      Object.keys(repo).some(k => !['path', 'slug', 'sonarProject', 'enabled'].includes(k)) ||
+      (repo.enabled !== undefined && (!Array.isArray(repo.enabled) || repo.enabled.length !== 0)) ||
+      !base || base.protocol !== 'https:' || base.username || base.password || base.href.includes('?') || base.href.includes('#')) {
+    throw new Error('Invalid exclusive read-only Sonar intake configuration');
+  }
+  const identity = { repository: repo.slug, instance: digest([base.origin, base.pathname.replace(/\/$/, '')]),
+    project: repo.sonarProject, branch: mode.branch, sha: mode.baselineSha };
+  return { base, identity, rule: mode.rule, path: mode.path, key: digest(['sonar-intake-v1', identity, mode.rule, mode.path]) };
+}
+type Scope = ReturnType<typeof validateSonarIntakeConfig>;
+type Anchor = NonNullable<IntakeState['anchor']>;
+const pageSize = 100;
+const eligibleImpacts = ['CODE_SMELL', 'MAINTAINABILITY', 'CODE_SMELL:MAINTAINABILITY'];
+// Keep the existing checkpoint fingerprint order independent of provider order and locale.
+const impactOrder = ['MAINTAINABILITY', 'RELIABILITY', 'SECURITY'];
+
+async function readBody(response: Response, max: number): Promise<string> {
+  if (!response.body || Number(response.headers.get('content-length')) > max) {
+    void response.body?.cancel().catch(() => {});
+    throw new Fault('response-size-or-format');
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > max) throw new Fault('response-size-or-format');
+      chunks.push(chunk.value);
+    }
+    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+  } catch {
+    void reader.cancel().catch(() => {});
+    throw new Fault('response-size-or-format');
+  } finally { reader.releaseLock(); }
+}
+
+function normalizeStatus(row: Record<string, unknown>): Finding['status'] {
+  const map = (s: unknown): Finding['status'] | undefined => {
+    switch (s) {
+      case 'OPEN': case 'CONFIRMED': case 'REOPENED': return 'open';
+      case 'ACCEPTED': case 'WONTFIX': return 'accepted';
+      case 'FALSE_POSITIVE': case 'FALSE-POSITIVE': return 'false-positive';
+      case 'FIXED': case 'REMOVED': return 'resolved';
+      default: return undefined;
+    }
+  };
+  const legacy = row.status === 'RESOLVED' || row.status === 'CLOSED' ? map(row.resolution) : map(row.status);
+  const modern = map(row.issueStatus);
+  const status = modern ?? legacy;
+  if (!status || (row.issueStatus !== undefined && !modern) || (row.status !== undefined && (!legacy || legacy !== status)) ||
+      (row.resolution !== undefined && row.resolution !== null && map(row.resolution) !== status)) return invalid();
+  return status;
+}
+
+function client(scope: Scope, ports: SonarIntakePorts) {
+  const fetcher = ports.fetch ?? fetch;
+  const auth = (ports.env ?? process.env).SONAR_TOKEN;
+  async function get(endpoint: string, params: Record<string, string>, raw = false): Promise<unknown> {
+    if (!auth || !/^[A-Za-z0-9_.-]{1,8192}$/u.test(auth)) throw new Fault('authentication-unavailable');
+    const url = new URL(scope.base.href);
+    url.pathname = `${url.pathname.replace(/\/$/, '')}/api/${endpoint}`;
+    url.search = new URLSearchParams(params).toString();
+    const signal = AbortSignal.timeout(10_000);
+    try {
+      const response = await fetcher(url, { method: 'GET', redirect: 'error', cache: 'no-store', signal,
+        headers: { authorization: `Bearer ${auth}`, accept: raw ? 'text/plain' : 'application/json' } });
+      if (response.status !== 200 || response.redirected) {
+        void response.body?.cancel().catch(() => {});
+        throw new Fault('provider-refused', response.redirected ? 0 : response.status);
+      }
+      const text = await readBody(response, raw ? 512 * 1024 : 1024 * 1024);
+      if (raw) return text;
+      try { return JSON.parse(text) as unknown; } catch { return invalid(); }
+    } catch (err) {
+      if (signal.aborted) throw new Fault('provider-timeout');
+      throw err instanceof Fault ? err : new Fault('transport-unavailable');
+    }
+  }
+  const { project, branch } = scope.identity;
+  return {
+    async latest(): Promise<Anchor> {
+      const doc = await get('project_analyses/search', { project, branch, p: '1', ps: '1' });
+      if (!object(doc) || !Array.isArray(doc.analyses) || doc.analyses.length !== 1) return invalid();
+      const row: unknown = doc.analyses[0];
+      if (!object(row) || !token(row.key) || !sha(row.revision)) return invalid();
+      if (row.revision !== scope.identity.sha) throw new Fault('baseline-sha-mismatch');
+      return { ...scope.identity, analysisId: row.key };
+    },
+    async issues(anchor: Anchor, index: number, exact?: string) {
+      const size = exact ? 1 : pageSize;
+      const doc = await get('issues/search', { componentKeys: project, branch, p: String(index), ps: String(size),
+        ...(exact ? { issues: exact } : { rules: scope.rule }) });
+      if (!object(doc) || !object(doc.paging) || doc.paging.pageIndex !== index || doc.paging.pageSize !== size ||
+          typeof doc.paging.total !== 'number' || !Number.isInteger(doc.paging.total) || doc.paging.total < 0 ||
+          doc.paging.total > (exact ? 1 : 10_000) || !Array.isArray(doc.issues) || !Array.isArray(doc.components) ||
+          (doc.total !== undefined && doc.total !== doc.paging.total) ||
+          doc.issues.length !== Math.min(size, doc.paging.total - (index - 1) * size)) return invalid();
+      const components = new Map<string, Record<string, unknown>>();
+      for (const c of doc.components as unknown[]) {
+        if (!object(c) || typeof c.key !== 'string' || components.has(c.key)) return invalid();
+        components.set(c.key, c);
+      }
+      let source: string[] | undefined;
+      const findings: Finding[] = [];
+      for (const row of doc.issues as unknown[]) {
+        if (!object(row) || !token(row.key) || !token(row.rule) || typeof row.component !== 'string' || row.project !== project ||
+            (row.branch !== undefined && row.branch !== branch) || (exact ? row.key !== exact : row.rule !== scope.rule) ||
+            typeof row.updateDate !== 'string' || row.updateDate.length > 35 || !Number.isFinite(Date.parse(row.updateDate))) return invalid();
+        const component = row.component, file = components.get(component)?.path;
+        if (!path(file, 240) || component !== `${project}:${file}` || component.length > 320) return invalid();
+        const line = row.line === undefined || row.line === null ? null : row.line;
+        if (line !== null && (typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1)) return invalid();
+        const type = row.type;
+        if (type !== undefined && (!token(type) || !['CODE_SMELL', 'BUG', 'VULNERABILITY', 'SECURITY_HOTSPOT'].includes(type))) return invalid();
+        const impacts = new Map<string, string>();
+        if (row.impacts !== undefined) {
+          if (!Array.isArray(row.impacts) || row.impacts.length > 3) return invalid();
+          for (const i of row.impacts as unknown[]) {
+            if (!object(i) || !token(i.softwareQuality) || !impactOrder.includes(i.softwareQuality) ||
+                !token(i.severity) || impacts.has(i.softwareQuality)) return invalid();
+            impacts.set(i.softwareQuality, i.severity);
+          }
+        }
+        const qualities = impactOrder.filter(quality => impacts.has(quality));
+        const impact = [type, ...qualities].filter(Boolean).join(':');
+        if (!impact || (row.severity !== undefined && !token(row.severity))) return invalid();
+        const status = normalizeStatus(row);
+        let context: string | null = null;
+        if (file === scope.path && row.rule === scope.rule && eligibleImpacts.includes(impact) && line !== null) {
+          if (!source) {
+            const raw = await get('sources/raw', { key: component, branch }, true);
+            if (typeof raw !== 'string') return invalid();
+            source = raw.split(/\r\n|\n|\r/u);
+            if (source.at(-1) === '') source.pop();
+          }
+          if (line > source.length) return invalid();
+          context = digest(source.slice(Math.max(0, line - 3), line + 2));
+        }
+        const version = digest([row.key, row.rule, impact, component, file, line, context, status,
+          row.status ?? null, row.issueStatus ?? null, row.resolution ?? null, row.severity ?? null,
+          qualities.map(quality => [quality, impacts.get(quality)]), new Date(row.updateDate).toISOString()]);
+        findings.push({ key: row.key, rule: row.rule, impact, component, path: file, line, context, status, version,
+          ref: `sha256:${digest([anchor, version])}` });
+      }
+      return { analysisId: anchor.analysisId, index, pageSize: size, total: doc.paging.total, findings };
+    },
+  };
+}
+
+function report(scope: Scope, state?: IntakeState, reason = 'not-run', selected?: Finding, terminal = false) {
+  const first = state?.pages[0];
+  return { mode: 'sonar-intake-read-only', authority: 'none', status: state?.status === 'collecting' && reason === 'ready-for-page' ||
+    state?.status === 'confirming' && reason === 'awaiting-final-snapshot' ? 'collecting' : 'held', reason, terminal,
+    blockers: ['independent-same-cause-and-canonical-authority-unavailable', 'issue-3-worker-to-publisher-handoff-missing'],
+    identity: { ...scope.identity, analysisId: state?.anchor?.analysisId ?? null, rule: scope.rule, path: scope.path },
+    coverage: { query: 'approved-rule-all-statuses', confirmed: state?.status === 'complete' && (reason === 'no-eligible-finding' || !!selected),
+      pagesSaved: state?.pages.length ?? 0, findingsSaved: state?.pages.reduce((n, p) => n + p.findings.length, 0) ?? 0,
+      total: first?.total ?? null, nextPage: state?.nextPage ?? null },
+    selected: selected ? { key: selected.key, line: selected.line, ref: selected.ref, version: selected.version } : null };
+}
+type Report = ReturnType<typeof report>;
+export function sonarIntakeReport(config: Config) {
+  const scope = validateSonarIntakeConfig(config);
+  const store = new Store(config.stateDir);
+  try { return store.sonarIntake<Report>(scope.key)?.report ?? report(scope); }
+  finally { store.close(); }
+}
+
+async function tick(store: Store, scope: Scope, ports: SonarIntakePorts): Promise<void> {
+  const saved = store.sonarIntake<Report>(scope.key);
+  if (saved?.report.terminal) return;
+  let state = saved?.checkpoint ? restore({ ...scope.identity, analysisId: saved.report.identity.analysisId }, saved.checkpoint) : undefined;
+  if (state?.retryAt != null && state.retryAt > Date.now()) return;
+  const save = (reason: string, selected?: Finding, terminal = false) => {
+    store.saveSonarIntake(scope.key, saved?.generation, state ? JSON.stringify(state) : null,
+      report(scope, state, reason, selected, terminal));
+  };
+  const sonar = client(scope, ports);
+  try {
+    if (state?.status === 'held') { save(state.reason, undefined, true); return; }
+    const before = await sonar.latest();
+    state ??= begin(before);
+    if (state.anchor?.analysisId !== before.analysisId) throw new Fault('snapshot-changed');
+    if (state.nextPage !== null) {
+      const page = await sonar.issues(before, state.nextPage);
+      state = advance(state, { kind: 'page', before, page, after: await sonar.latest() }, Date.now());
+      save(state.reason, undefined, state.status === 'held');
+      return;
+    }
+    const complete = advance(state, { kind: 'confirm', current: before }, Date.now());
+    const selection = selectSonarFinding(complete, before, { rules: [scope.rule], impacts: eligibleImpacts, paths: [scope.path] });
+    if (selection.status === 'held') { save(selection.reason); return; }
+    const selected = selection.selected;
+    if (selected) {
+      const current = (await sonar.issues(before, 1, selected.key)).findings[0];
+      const after = await sonar.latest();
+      if (after.analysisId !== before.analysisId) throw new Fault('snapshot-changed');
+      if (!current || current.version !== selected.version || current.status !== 'open') {
+        save(current ? 'selected-finding-changed' : 'selected-finding-missing');
+        return;
+      }
+    }
+    state = complete;
+    save(selected ? 'issue-3-worker-to-publisher-handoff-missing' : 'no-eligible-finding', selected ?? undefined);
+  } catch (err) {
+    if (!(err instanceof Fault)) throw err;
+    if (state && (err.status === 429 || err.status >= 500)) {
+      state = advance(state, { kind: 'provider-error', status: err.status }, Date.now());
+      save(state.reason, undefined, state.status === 'held');
+    } else save(err.message, undefined, !!state && ['snapshot-changed', 'baseline-sha-mismatch'].includes(err.message));
+  }
+}
+
+export async function runSonarIntake(config: Config, once: boolean, ports: SonarIntakePorts = {}): Promise<void> {
+  const scope = validateSonarIntakeConfig(config);
+  const store = new Store(config.stateDir);
+  try {
+    do {
+      await tick(store, scope, ports);
+      if (!once) await new Promise(resolve => setTimeout(resolve, config.intervalMs ?? 60_000));
+    } while (!once);
+  } finally { store.close(); }
+}
