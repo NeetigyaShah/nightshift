@@ -329,10 +329,11 @@ export function requireApprovedScenario(actual: PilotScenario | undefined, appro
   if (!same(actual, approved)) throw new PilotApprovalChanged('Operator scenario does not match pilot preflight');
 }
 
-async function assertPilotBinding(config: Config, repo: RepoConfig, approved: PilotScenario) {
+export async function assertPilotBinding(config: Config, repo: RepoConfig, approved: PilotScenario, allowedPaths?: string[]) {
   try {
     const current = await policy(config, repo);
     requireApprovedScenario(await bindPilotScenario(config, repo, current.p, current.r), approved);
+    if (allowedPaths !== undefined && !same(allowedPaths, current.r.paths)) throw new Error('Approved repair scope changed');
   } catch (cause) {
     throw new PilotApprovalChanged('Could not revalidate the approved pilot scenario', { cause });
   }
