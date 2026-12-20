@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
 import { advanceSonarInventory as advance, beginSonarInventory as begin, restoreSonarInventory as restore,
   selectSonarFinding, type IntakeState } from './sonar-intake-evidence.ts';
+import { reviewSonarCase, saveSonarCaseLink, type CaseLink, type CaseLinkRefusal, type SonarCaseEvidence } from './sonar-case-admission.ts';
+import { linkedPilotInspection } from './sonar-pilot-inspection.ts';
 import type { Finding } from './sonar-remediation-evidence.ts';
 import { Store } from './store.ts';
 import type { Config } from './types.ts';
 
-export type SonarIntakePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; fixtureState?: boolean };
+export type SonarIntakePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; fixtureState?: boolean;
+  caseEvidence?: SonarCaseEvidence };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/u.test(v);
 const sha = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{40}$/u.test(v) && !/^0+$/u.test(v);
@@ -179,22 +182,34 @@ function client(scope: Scope, ports: SonarIntakePorts) {
   };
 }
 
-function report(scope: Scope, state?: IntakeState, reason = 'not-run', selected?: Finding, terminal = false) {
+const handoffMissing = 'issue-3-worker-to-publisher-handoff-missing';
+function report(scope: Scope, state?: IntakeState, reason = 'not-run', selected?: Finding, terminal = false,
+  caseLink: CaseLink | null = null, caseLinkRefusal: CaseLinkRefusal | null = selected ? 'evidence-unavailable' : null) {
   const first = state?.pages[0];
   return { mode: 'sonar-intake-read-only', authority: 'none', status: state?.status === 'collecting' && reason === 'ready-for-page' ||
     state?.status === 'confirming' && reason === 'awaiting-final-snapshot' ? 'collecting' : 'held', reason, terminal,
-    blockers: ['independent-same-cause-and-canonical-authority-unavailable', 'issue-3-worker-to-publisher-handoff-missing'],
+    blockers: caseLink ? [handoffMissing] : ['independent-same-cause-and-canonical-authority-unavailable', handoffMissing],
     identity: { ...scope.identity, analysisId: state?.anchor?.analysisId ?? null, rule: scope.rule, path: scope.path },
     coverage: { query: 'approved-rule-all-statuses', confirmed: state?.status === 'complete' && (reason === 'no-eligible-finding' || !!selected),
       pagesSaved: state?.pages.length ?? 0, findingsSaved: state?.pages.reduce((n, p) => n + p.findings.length, 0) ?? 0,
       total: first?.total ?? null, nextPage: state?.nextPage ?? null },
-    selected: selected ? { key: selected.key, line: selected.line, ref: selected.ref, version: selected.version } : null };
+    selected: selected ? { key: selected.key, line: selected.line, ref: selected.ref, version: selected.version } : null,
+    caseLink, caseLinkRefusal };
 }
 type Report = ReturnType<typeof report>;
 export function sonarIntakeReport(config: Config) {
   const scope = validateSonarIntakeConfig(config);
   const store = new Store(config.stateDir);
-  try { return store.sonarIntake<Report>(scope.key)?.report ?? report(scope); }
+  try {
+    const saved = store.sonarIntake<Report>(scope.key)?.report;
+    if (!saved) return report(scope);
+    const caseLink = saved.caseLink ?? null;
+    return { ...saved, caseLink,
+      caseLinkRefusal: saved.caseLinkRefusal ?? (saved.selected && !caseLink ? 'evidence-unavailable' : null),
+      ...(caseLink && saved.selected ? { pilotInspection: linkedPilotInspection(config.stateDir, scope.identity.project, {
+        repository: scope.identity.repository, issue: caseLink.issueNumber, caseId: caseLink.canonicalCase, base: scope.identity.sha,
+      }) } : {}) };
+  }
   finally { store.close(); }
 }
 
@@ -203,9 +218,9 @@ async function tick(store: Store, scope: Scope, ports: SonarIntakePorts): Promis
   if (saved?.report.terminal) return;
   let state = saved?.checkpoint ? restore({ ...scope.identity, analysisId: saved.report.identity.analysisId }, saved.checkpoint) : undefined;
   if (state?.retryAt != null && state.retryAt > Date.now()) return;
-  const save = (reason: string, selected?: Finding, terminal = false) => {
+  const save = (reason: string, selected?: Finding, terminal = false, refusal?: CaseLinkRefusal) => {
     store.saveSonarIntake(scope.key, saved?.generation, state ? JSON.stringify(state) : null,
-      report(scope, state, reason, selected, terminal));
+      report(scope, state, reason, selected, terminal, null, refusal));
   };
   const sonar = client(scope, ports);
   try {
@@ -224,16 +239,30 @@ async function tick(store: Store, scope: Scope, ports: SonarIntakePorts): Promis
     if (selection.status === 'held') { save(selection.reason); return; }
     const selected = selection.selected;
     if (selected) {
-      const current = (await sonar.issues(before, 1, selected.key)).findings[0];
-      const after = await sonar.latest();
-      if (after.analysisId !== before.analysisId) throw new Fault('snapshot-changed');
-      if (!current || current.version !== selected.version || current.status !== 'open') {
-        save(current ? 'selected-finding-changed' : 'selected-finding-missing');
+      const recheckFinding = async () => {
+        const current = (await sonar.issues(before, 1, selected.key)).findings[0];
+        const after = await sonar.latest();
+        if (after.analysisId !== before.analysisId) throw new Fault('snapshot-changed');
+        if (!current) throw new Fault('selected-finding-missing');
+        if (current.version !== selected.version || current.ref !== selected.ref || current.status !== 'open') {
+          throw new Fault('selected-finding-changed');
+        }
+      };
+      await recheckFinding();
+      if (saved && ports.fixtureState === true && ports.caseEvidence) {
+        const reviewed = await reviewSonarCase(store, { repository: before.repository, base: before.sha,
+          instance: before.instance, project: before.project, sourceRef: selected.ref,
+          finding: { id: selected.key, analysis: before.analysisId, version: selected.version, state: 'open', order: saved.generation } },
+        ports.caseEvidence, recheckFinding);
+        state = complete;
+        if ('reason' in reviewed) save(handoffMissing, selected, false, reviewed.reason);
+        else saveSonarCaseLink(store, scope.key, saved.generation, JSON.stringify(complete), reviewed,
+          (link, refusal) => report(scope, complete, handoffMissing, selected, false, link, refusal));
         return;
       }
     }
     state = complete;
-    save(selected ? 'issue-3-worker-to-publisher-handoff-missing' : 'no-eligible-finding', selected ?? undefined);
+    save(selected ? handoffMissing : 'no-eligible-finding', selected ?? undefined);
   } catch (err) {
     if (!(err instanceof Fault)) throw err;
     if (state && (err.status === 429 || err.status >= 500)) {
