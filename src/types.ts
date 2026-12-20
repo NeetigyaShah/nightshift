@@ -11,4 +11,4 @@ export type Assessment = { disposition: 'repair' | 'duplicate' | 'already-fixed'
 export type Repair = { base: string; sha: string; worktree: string; vortex?: { project: string; candidate: string; diffSha256: string; status: 'passed'; evidenceRef: string } };
 export type Verification = { passed: boolean; reason: string; evidence: string[]; retryable?: true };
 export type RepairAttempt = { number: number; previous?: { candidate: Repair; verification: Verification } };
-export type PublishResult = { status: 'published' | 'recorded' | 'blocked' | 'waiting'; reason: string; url?: string };
+export type PublishResult = { status: 'published' | 'recorded' | 'blocked' | 'waiting'; reason: string; url?: string; analysisUrl?: string };
