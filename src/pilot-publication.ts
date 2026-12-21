@@ -3,7 +3,11 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pilotPublicationStage, readPilotPublication, type PilotApproval, type PilotPublicationReceipt } from './pilot-outcome.ts';
-import { publish } from './publisher.ts';
+import { publish, publisherCapabilities } from './publisher.ts';
+import { confirmLinkedCase, linkedRemediation } from './linked-remediation.ts';
+import { productionCaseEvidence } from './sonar-case-reader.ts';
+import { remediationReader } from './sonar-remediation-reader.ts';
+import type { SonarCaseEvidence } from './sonar-case-admission.ts';
 import { assertPilotBinding } from './repair.ts';
 import { trustedStateDirectory } from './state-path.ts';
 import { Store } from './store.ts';
@@ -13,6 +17,7 @@ import type { Config, RepoConfig, Signal } from './types.ts';
 export type PilotPublicationFixture = {
   capabilities: NonNullable<Parameters<typeof publish>[8]>;
   assertPilotBinding: typeof assertPilotBinding;
+  caseEvidence?: SonarCaseEvidence;
 };
 type Pins = { base: string; candidate: string };
 type Refusal = 'invalid-scope-or-pins' | 'approval-unavailable' | 'case-busy' | 'authority-changed' | 'publisher-blocked' | 'handoff-unavailable';
@@ -76,12 +81,15 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
     const { pilot, pilotRepo, repo, project } = selected;
     const read = () => readPilotPublication(config.stateDir, pilot, project);
     const { approval, publication } = read();
-    const publisher = digest(config);
     if (!approval || approval.repair.base !== pins.base || approval.repair.sha !== pins.candidate ||
-        publication === null || (publication && publication.publisher !== publisher)) return blocked('approval-unavailable');
+        publication === null) return blocked('approval-unavailable');
 
     const store = new Store(config.stateDir);
     try {
+      const readLink = () => linkedRemediation(store, config, pilot, pins.base);
+      const link = readLink();
+      const publisher = digest(link ? [config, link] : config);
+      if (publication && publication.publisher !== publisher) return blocked('authority-changed');
       const lease = store.claim(`${repo.slug.toLowerCase()}:issue:${pilot.issue}`, approval.caseId, leaseMs);
       if (!lease) return blocked('case-busy');
       let alive = true;
@@ -94,7 +102,7 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
       const assertSnapshot = () => {
         assertOwned();
         const current = read();
-        if (current.approval?.fingerprint !== approval.fingerprint || !isDeepStrictEqual(current.publication, saved)) {
+        if (!isDeepStrictEqual(readLink(), link) || current.approval?.fingerprint !== approval.fingerprint || !isDeepStrictEqual(current.publication, saved)) {
           throw new Error('Pilot publication approval changed');
         }
         assertOwned();
@@ -106,6 +114,11 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
           await options.assertConfig();
           await (options.fixture?.assertPilotBinding ?? assertPilotBinding)(pilotConfig, pilotRepo, approval.scenario, approval.assessment.allowedPaths);
           await assertCheckout(config.stateDir, repo, approval);
+          if (link) {
+            const reader = options.fixture ? options.fixture.caseEvidence : productionCaseEvidence(config);
+            if (!reader) throw new Error('Missing independent cause review');
+            await confirmLinkedCase(link, reader, pilot.issue, store.signal(approval.caseId).id);
+          }
           assertSnapshot();
         } catch { vetoed = true; throw new Error('Pilot publication authority changed or could not be revalidated'); }
       };
@@ -121,19 +134,37 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
         if (saved?.status === 'published' && saved.pullRequest) {
           return { status: 'published', base: pins.base, candidate: pins.candidate, pullRequest: saved.pullRequest };
         }
-        if (!saved) record('pending');
+        if (!saved) {
+          store.db.exec('BEGIN IMMEDIATE');
+          try { record('pending'); store.db.exec('COMMIT'); }
+          catch (error) { store.db.exec('ROLLBACK'); throw error; }
+        }
         // These exact-SHA entries come from the two validated scenario observations,
         // not from operator pins or an imported/assumed pass. Retain inspector evidence.
         const { before, after, assessment } = approval;
         const verification = { ...approval.verification, evidence: [...approval.verification.evidence,
           `${before.sha} ${before.id}: ${before.outcome} [${before.evidenceRef}]`,
           `${after.sha} ${after.id}: ${after.outcome} [${after.evidenceRef}]`] };
-        const signal: Signal = { id: approval.caseId, kind: 'issue', issue: pilot.issue, repo: repo.slug,
+        const signal: Signal = { id: approval.caseId, kind: link ? 'sonar' : 'issue', issue: pilot.issue, repo: repo.slug,
           base: before.sha, title: `Issue #${pilot.issue}`, detail: '', evidence: [] };
+        const capabilities = options.fixture?.capabilities ?? publisherCapabilities();
+        const ports = { ...capabilities };
+        if (link) {
+          const finding = link.pin.finding;
+          signal.data = { key: finding.id, version: finding.version };
+          const acquire = options.fixture ? capabilities.remediation : remediationReader(config);
+          ports.remediation = async anchor => {
+            const packet = await acquire?.(anchor);
+            if (!packet || packet.scope.instance !== link.pin.instance || packet.scope.rule !== link.rule ||
+                anchor.baseBranch !== link.branch || packet.evidence.before.id !== finding.analysis ||
+                packet.evidence.current.finding?.path !== link.path) return;
+            return packet;
+          };
+        }
         // The policy permits a path itself or descendants; the publisher spells
         // subtree rules with a trailing slash and intersects them with its own allowlist.
         const result = await publish(config, repo, signal, { ...assessment, allowedPaths: assessment.allowedPaths.flatMap(path => [path, `${path}/`]) },
-          approval.caseId, assertOwned, approval.repair, verification, options.fixture?.capabilities, beforeWrite);
+          approval.caseId, assertOwned, approval.repair, verification, ports, beforeWrite);
         if (result.status === 'published') {
           const prefix = `https://github.com/${repo.slug}/pull/`;
           const number = result.url?.startsWith(prefix) ? result.url.slice(prefix.length) : '';

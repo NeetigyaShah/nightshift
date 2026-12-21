@@ -4,10 +4,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { localTriage } from './local-triage.ts';
 import { run } from './crew.ts';
+import { readCaseHistory } from './case-history.ts';
+import { runSerialCase } from './serial-case.ts';
 import { hashTriage, validateTriageConfig } from './issue-triage-config.ts';
 import { TriageFault } from './issue-triage-http.ts';
 import { triageReport, type TriagePorts } from './issue-triage-runtime.ts';
 import { Store, redact } from './store.ts';
+import { sonarIntakeReport, validateSonarIntakeConfig, type SonarIntakePorts } from './sonar-intake-runtime.ts';
 import { readPilotOutcome } from './pilot-outcome.ts';
 import { publishPilot, type PilotPublicationFixture } from './pilot-publication.ts';
 import { applyManualHandoff } from './pilot-handoff.ts';
@@ -37,7 +40,7 @@ async function readConfig(file: string, stateDirectory: (value: string) => strin
   for (const key of ['intervalMs', 'concurrency'] as const) if (raw[key] !== undefined && (!Number.isSafeInteger(raw[key]) || Number(raw[key]) <= 0 || (key === 'concurrency' && Number(raw[key]) > 64))) throw new Error(`Invalid ${key}`);
   if (raw.tirion !== undefined && (typeof raw.tirion !== 'string' || !raw.tirion.trim())) throw new Error('Invalid worker executable');
   if (raw.scan !== undefined) checkCommand(raw.scan);
-  if (raw.sonarUrl !== undefined) {
+  if (raw.sonarUrl !== undefined && raw.sonarIntake === undefined) {
     if (typeof raw.sonarUrl !== 'string') throw new Error('Invalid Sonar URL');
     const url = new URL(raw.sonarUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid Sonar URL');
@@ -76,6 +79,7 @@ async function readConfig(file: string, stateDirectory: (value: string) => strin
     }
   }
   const config = { ...raw, stateDir, publish: raw.publish === true } as Config;
+  if (raw.sonarIntake !== undefined) validateSonarIntakeConfig(config);
   if (raw.triage !== undefined) {
     config.triage = validateTriageConfig(config);
     triageConfigProof.set(config, { path: configPath, digest: hashTriage(contents) });
@@ -112,9 +116,29 @@ async function pilotPublish(flags: string[], fixture?: PilotPublicationFixture) 
   } catch { return { status: 'blocked', reason: 'invalid-scope-or-pins' } as const; }
 }
 
-export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; pilotPublicationFixture?: PilotPublicationFixture; print?: (line: string) => void } = {}): Promise<void> {
+export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; sonarIntakePorts?: SonarIntakePorts; pilotPublicationFixture?: PilotPublicationFixture; print?: (line: string) => void } = {}): Promise<void> {
   const print = options.print ?? console.log;
   const [action, ...flags] = args;
+  if (action === 'case-run') {
+    if (flags.length) throw new Error('Usage: case-run (no path arguments)');
+    const directory = operatorStateDirectory('serial-config');
+    const paths = ['triage.json', 'pilot.json', 'sonar.json'].map(name => resolve(directory, name));
+    const pins = new Map<string, { path: string; digest: string }>();
+    const load = (file: string) => readConfig(file, operatorStateDirectory, (path, text) => pins.set(file, { path, digest: hashTriage(text) }));
+    const [triage, pilot, sonar] = await Promise.all(paths.map(async path => {
+      if (await realpath(path) !== path) throw new Error('Serial configuration must not be redirected');
+      return load(path);
+    }));
+    if (new Set(Array.from(pins.values(), pin => pin.path)).size !== 3) throw new Error('Expected separate triage, pilot and Sonar configurations');
+    const result = await runSerialCase({ triage, pilot, sonar }, async () => {
+      for (const [file, pin] of pins) {
+        const path = await realpath(file);
+        if (path !== pin.path || pin.digest !== hashTriage(await readFile(path, 'utf8'))) throw new TriageFault('operator-config-changed');
+      }
+    });
+    print(redact({ event: 'case.tick', ...result }));
+    return;
+  }
   if (action === 'pilot-publish') {
     print(redact({ event: 'pilot.publication-handoff', ...await pilotPublish(flags, options.pilotPublicationFixture) }));
     return;
@@ -154,7 +178,7 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     if (note) print(JSON.parse(redact(note)));
     return;
   }
-  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
+  if (!['run', 'report', 'case-history'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | case-history --config PILOT | case-run | pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
   let file: string | undefined;
   let once = false;
   for (let i = 0; i < flags.length; i++) {
@@ -165,9 +189,14 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
   if (!file) throw new Error('--config is required');
   // The executable never supplies ports. Fixture authority is an in-process capability,
   // not a field in the JSON config or a switch/environment setting.
-  const config = options.triagePorts?.fixtureState === true
+  const config = options.triagePorts?.fixtureState === true || options.sonarIntakePorts?.fixtureState === true
     ? await readConfig(file, trustedStateDirectory)
     : await loadConfig(file);
+  if (action === 'case-history') {
+    if (!config.pilot) throw new Error('Case history requires a scoped pilot configuration');
+    print(redact({ event: 'case.history', history: readCaseHistory(config.stateDir, config.pilot.repo, config.pilot.issue) ?? null }));
+    return;
+  }
   if (action === 'run') {
     const proof = triageConfigProof.get(config);
     const assertPolicy = proof ? async () => {
@@ -177,10 +206,14 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
       } catch { /* An unreadable or replaced config revokes dispatch. */ }
       throw new TriageFault('operator-config-changed');
     } : undefined;
-    await run(config, { once, triagePorts: { ...options.triagePorts, assertPolicy } });
+    await run(config, { once, triagePorts: { ...options.triagePorts, assertPolicy }, sonarIntakePorts: options.sonarIntakePorts });
     return;
   }
   const time = new Date().toISOString();
+  if (config.sonarIntake !== undefined) {
+    print(redact({ time, event: 'morning.report', ...sonarIntakeReport(config) }));
+    return;
+  }
   if (config.triage) {
     print(redact({ time, event: 'morning.report', ...triageReport(config, options.triagePorts?.fixtureState) }));
     return;

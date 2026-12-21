@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createWorkQueue, createWorkQueueSqliteEventStore } from '@future-agi/omega-core';
 import { run, type Services } from '../src/crew.ts';
 import { readPilotOutcome } from '../src/pilot-outcome.ts';
+import { linkedPilotInspection } from '../src/sonar-pilot-inspection.ts';
 import { readPilotScenarioReceipt, requireApprovedScenario } from '../src/repair.ts';
 import { Store, signalKey } from '../src/store.ts';
 import { pilotEvidenceText, pilotRejectionFeedback, pilotVersion, type PilotScenario, type PilotVerification, type ScenarioObservation } from '../src/pilot.ts';
@@ -391,11 +392,17 @@ test('pilot limits intake to one issue and passes independent rejection to the n
     const readOutcome = () => readPilotOutcome(f.config.stateDir, f.config.pilot!, f.config.repos[0]!.sonarProject);
     const outcome = readOutcome();
     assert.equal(outcome.outcome, 'local-inspection-recorded');
+    const link = { repository: f.config.pilot!.repo, issue: f.config.pilot!.issue, base: seatsScenario.base, caseId: id() };
+    const inspectLink = (input: typeof link) => linkedPilotInspection(f.config.stateDir, f.config.repos[0]!.sonarProject!, input);
+    assert.deepEqual(inspectLink(link), { status: 'local-inspection-recorded', base: link.base, candidate: candidates[1]!.sha });
+    assert.deepEqual(inspectLink({ ...link, issue: link.issue + 1 }), { status: 'pilot-case-mismatch' });
+    assert.deepEqual(inspectLink({ ...link, base: 'e'.repeat(40) }), { status: 'pilot-inspection-mismatch' });
     assert.doesNotMatch(JSON.stringify(outcome), /retry-(?:reason|rationale|failure)-sample/);
     const publication = f.store.output<{ attempts: { vortex: NonNullable<Repair['vortex']> }[] }>(id(), 'publication')!;
     publication.attempts[0]!.vortex.evidenceRef = candidates[1]!.vortex!.evidenceRef;
     f.store.save(id(), 'publication', publication);
     assert.equal(readOutcome().outcome, 'inconsistent-receipts');
+    assert.deepEqual(inspectLink(link), { status: 'pilot-inspection-unavailable' });
   } finally { await f.cleanup(); }
 });
 

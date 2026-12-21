@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, realpath, lstat, unlink } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import type { Config, RepoConfig, Signal, Assessment, Repair, Verification, PublishResult } from './types.ts';
+import { decideSonarRemediation, type EvidencePacket, type TrustedScope } from './sonar-remediation-evidence.ts';
 
 type Receipt = { scope: string; effects: Record<string, { state: 'pending' | 'done'; value?: unknown }> };
 const sha = /^[0-9a-f]{40}$/;
@@ -23,11 +24,21 @@ function publicationText(value: string, secrets: (string | undefined)[], limit =
     .replace(/@/g, '@\u200b').trim().slice(0, limit);
 }
 
-type PublisherCapabilities = {
+type RemediationAnchor = Readonly<{
+  caseId: string; signalId: string; findingKey: string; findingVersion: string;
+  repository: string; sonarUrl: string; project: string;
+  baseBranch: string; base: string; branch: string; candidate: string;
+  taskId: string; analysisId: string;
+}>;
+
+export type PublisherCapabilities = {
   command: typeof runPublisherCommand;
   fetch: typeof fetch;
   env: NodeJS.ProcessEnv;
   syncDirectory: (dir: string) => Promise<void>;
+  // Trusted in-process only. Authenticate the instance at sonarUrl and obtain
+  // normalized receipts and independently pinned scope, not signal/model claims.
+  remediation?: (anchor: RemediationAnchor) => Promise<{ scope: TrustedScope; evidence: EvidencePacket } | undefined>;
 };
 class PublicationFault extends Error {}
 function requireThat(ok: unknown, reason: string): asserts ok { if (!ok) throw new PublicationFault(reason); }
@@ -46,10 +57,12 @@ export function runPublisherCommand(file: string, args: string[], cwd: string, e
   });
 }
 
-export async function publish(config: Config, repo: RepoConfig, signal: Signal, assessment: Assessment, caseId: string, assertOwned: () => void, repair?: Repair, verification?: Verification, capabilities: PublisherCapabilities = {
-  command: runPublisherCommand, fetch: globalThis.fetch, env: process.env,
-  syncDirectory: async dir => { const d = await open(dir, 'r'); try { await d.sync(); } finally { await d.close(); } },
-}, beforeWrite?: () => Promise<void>): Promise<PublishResult> {
+export function publisherCapabilities(): PublisherCapabilities {
+  return { command: runPublisherCommand, fetch: globalThis.fetch, env: process.env,
+    syncDirectory: async dir => { const d = await open(dir, 'r'); try { await d.sync(); } finally { await d.close(); } } };
+}
+
+export async function publish(config: Config, repo: RepoConfig, signal: Signal, assessment: Assessment, caseId: string, assertOwned: () => void, repair?: Repair, verification?: Verification, capabilities = publisherCapabilities(), beforeWrite?: () => Promise<void>): Promise<PublishResult> {
   const blocked = (reason: string): PublishResult => ({ status: 'blocked', reason });
   if (config.pilot) return { status: 'recorded', reason: 'Pilot is NO PUBLISH; no remote effects' };
   const { command, env, syncDirectory } = capabilities;
@@ -72,6 +85,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     assertOwned();
     // No credential discovery or remote requests until repair authority is complete.
     let executable: string | undefined;
+    let sonarRepair: { read: NonNullable<PublisherCapabilities['remediation']>; findingKey: string; findingVersion: string; signalId: string } | undefined;
     if (assessment.disposition === 'repair') {
       requireThat(repair && verification?.passed === true && verification.evidence.length > 0 && assessment.evidence.length > 0 && repo.checks?.length, 'Passing independent verification and suite evidence required');
       requireThat(sha.test(repair.sha) && sha.test(repair.base) && repair.sha !== repair.base && verification.evidence.some(e => e.includes(repair.sha)) && verification.evidence.some(e => e.includes(repair.base)), 'Verification must identify exact distinct candidate and base');
@@ -83,6 +97,16 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
         /^[a-f0-9]{64}$/.test(vortex.diffSha256) && 'evidenceRef' in vortex && typeof vortex.evidenceRef === 'string' && evidenceRef.test(vortex.evidenceRef), 'Invalid candidate-bound Vortex receipt');
       requireThat(!signal.base || signal.base === repair.base, 'Signal base mismatch');
       requireThat(signal.kind !== 'pull-request' || repo.allowPrRepairs === true, 'Pull request repairs disabled');
+      if (signal.kind === 'sonar') {
+        const read = capabilities.remediation;
+        requireThat(typeof read === 'function', 'Trusted Sonar remediation reader required');
+        // The delivery id is opaque. Only an explicit normalized key/version can
+        // pin the finding inspected before the repair; legacy discovery lacks it.
+        const { key, version } = signal.data ?? {};
+        requireThat(typeof key === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(key) &&
+          typeof version === 'string' && /^[a-f0-9]{64}$/.test(version) && version !== '0'.repeat(64), 'Sonar signal must pin a finding key and version');
+        sonarRepair = { read, findingKey: key, findingVersion: version, signalId: signal.id };
+      }
       requireThat(config.scan && config.sonarUrl && repo.sonarProject, 'Trusted scanner configuration required');
       const url = new URL(config.sonarUrl);
       requireThat(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash, 'Trusted HTTPS Sonar URL required');
@@ -237,7 +261,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     const allowed = repo.allowedPaths;
     requireThat(allowed?.length && assessment.allowedPaths.length, 'Explicit path scope required');
     const pathAllowed = (path: string, rules: string[]) => rules.some(rule => {
-      if (!rule || rule.startsWith('/') || rule.includes('\\') || rule.split('/').includes('..') || /[*?\[\]]/.test(rule)) return false;
+      if (!rule || rule.startsWith('/') || rule.includes('\\') || rule.split('/').includes('..') || /[*?]/.test(rule)) return false;
       return path === rule || (rule.endsWith('/') && path.startsWith(rule));
     });
     const checkCandidate = async () => {
@@ -318,11 +342,33 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     requireThat(task?.id === taskId && task.componentKey === repo.sonarProject, 'Sonar task project mismatch');
     if (task.status === 'PENDING' || task.status === 'IN_PROGRESS') return { status: 'waiting', reason: 'Exact scanner task pending; no PR created' };
     requireThat(task.status === 'SUCCESS' && typeof task.analysisId === 'string' && /^[\w-]+$/.test(task.analysisId), 'Sonar task failed or analysis missing');
+    const analysisId: string = task.analysisId;
     const analysisRows = await sonarGet(sonarEndpoint('api/project_analyses/search', { project: repo.sonarProject, branch, ps: '100' }));
-    requireThat(Array.isArray(analysisRows.analyses) && analysisRows.analyses.some((a: any) => a.key === task.analysisId && a.revision === repair.sha), 'Sonar analysis revision mismatch or unavailable');
-    const analysisUrl = sonarEndpoint('api/qualitygates/project_status', { analysisId: task.analysisId });
+    const analyses: unknown = analysisRows?.analyses;
+    const matchesScan = (a: unknown) => a !== null && typeof a === 'object' &&
+      'key' in a && a.key === analysisId && 'revision' in a && a.revision === repair.sha;
+    requireThat(Array.isArray(analyses) && analyses.some(matchesScan), 'Sonar analysis revision mismatch or unavailable');
+    if (sonarRepair) requireThat(matchesScan(analyses[0]), 'Sonar remediation analysis was superseded');
+    const analysisUrl = sonarEndpoint('api/qualitygates/project_status', { analysisId });
     const gate = await sonarGet(analysisUrl);
     requireThat(gate.projectStatus?.status === 'OK' && Array.isArray(gate.projectStatus.conditions) && gate.projectStatus.conditions.length > 0 && gate.projectStatus.conditions.every((c: any) => c.status === 'OK' || c.status === 'NOT_COMPUTED'), 'Sonar quality gate missing or failed');
+    if (sonarRepair) {
+      const { read, findingKey, findingVersion, signalId } = sonarRepair;
+      const anchor = Object.freeze({ caseId, signalId, findingKey, findingVersion, repository: repo.slug,
+        sonarUrl: sonar.toString(), project: repo.sonarProject, baseBranch, base: repair.base, branch, candidate: repair.sha, taskId, analysisId });
+      const packet = await read(anchor);
+      requireThat(packet, 'Trusted Sonar remediation evidence unavailable');
+      const { scope, evidence } = packet;
+      requireThat(scope?.repository === anchor.repository && scope.project === anchor.project && scope.findingKey === findingKey &&
+        scope.baseline?.branch === baseBranch && scope.baseline.sha === anchor.base &&
+        scope.candidate?.branch === branch && scope.candidate.sha === anchor.candidate, 'Sonar remediation scope does not match this repair and finding');
+      requireThat(evidence?.task?.id === taskId && evidence.task.analysisId === analysisId, 'Sonar remediation task or analysis does not match the authenticated scan');
+      const decision = decideSonarRemediation(scope, evidence);
+      requireThat(decision.outcome === 'verified' && decision.reason === 'finding-disappeared', `Sonar remediation veto: ${decision.reason}`);
+      // The validator matched this current row to the selected baseline row.
+      requireThat(evidence.current.finding?.key === findingKey && evidence.current.finding.version === findingVersion, 'Sonar remediation finding version does not match the pinned signal');
+      scan.value = { taskId, remediation: { analysisId, findingKey, findingVersion, refs: decision.refs } };
+    }
     scan.state = 'done'; await save();
     // Scanner metadata is normally ignored. Any tracked or untracked candidate changes
     // are still disqualifying; never clean or commit them on behalf of the scanner.
@@ -362,12 +408,14 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
         `## Repro\n${text(signal.title, 200)}\nScenario: ${text(acceptance.scenario)}\nExpected: ${text(acceptance.expected)}\nObserved on pinned base ${repair.base}: ${text(acceptance.observed)}`,
         `## Cause\n${text(assessment.rootCause!)}`,
         `## Fix\nCandidate ${repair.sha} changes ${changedPaths.length} file(s):\n${changedPaths.map(p => `- \`${text(p, 200).replace(/`/g, "'")}\``).join('\n')}`,
-        `## Verification\n${text(verification.reason)}\nIndependent verification covers exact candidate and base.\nSonar task ${taskId}, analysis ${text(task.analysisId, 100)}: quality gate OK.${repair.vortex ? `\nVortex evidence: ${repair.vortex.evidenceRef}` : ''}`,
+        `## Verification\n${text(verification.reason)}\nIndependent verification covers exact candidate and base.\nSonar task ${taskId}, analysis ${text(analysisId, 100)}: quality gate OK.${repair.vortex ? `\nVortex evidence: ${repair.vortex.evidenceRef}` : ''}`,
+        ...(sonarRepair ? [`Finding: ${text(sonarRepair.findingKey)} · [Exact analysis](${analysisUrl.href})`] : []),
         marker].join('\n\n');
-      return api(`${prefix}/pulls`, 'POST', { title: `NightCrew: ${safeText(signal.title).slice(0, 180)}`, head: branch, base: baseBranch, body, draft: false, maintainer_can_modify: false });
+      return api(`${prefix}/pulls`, 'POST', { title: `NightCrew: ${text(signal.title, 180)}`, head: branch, base: baseBranch, body, draft: false, maintainer_can_modify: false });
     }) as { html_url?: string };
     requireThat(typeof pr.html_url === 'string' && pr.html_url.startsWith(`https://github.com/${repo.slug}/pull/`), 'Invalid PR receipt URL');
-    return { status: 'published', reason: 'Exact gated candidate published for human review; never merged', url: pr.html_url };
+    return { status: 'published', reason: 'Exact gated candidate published for human review; never merged', url: pr.html_url,
+      ...(sonarRepair ? { analysisUrl: analysisUrl.toString() } : {}) };
   } catch (error) {
     // Only our fixed messages may escape; process/API bodies are never surfaced.
     const known = error instanceof PublicationFault;
