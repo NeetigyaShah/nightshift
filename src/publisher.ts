@@ -49,7 +49,7 @@ export function runPublisherCommand(file: string, args: string[], cwd: string, e
 export async function publish(config: Config, repo: RepoConfig, signal: Signal, assessment: Assessment, caseId: string, assertOwned: () => void, repair?: Repair, verification?: Verification, capabilities: PublisherCapabilities = {
   command: runPublisherCommand, fetch: globalThis.fetch, env: process.env,
   syncDirectory: async dir => { const d = await open(dir, 'r'); try { await d.sync(); } finally { await d.close(); } },
-}): Promise<PublishResult> {
+}, beforeWrite?: () => Promise<void>): Promise<PublishResult> {
   const blocked = (reason: string): PublishResult => ({ status: 'blocked', reason });
   if (config.pilot) return { status: 'recorded', reason: 'Pilot is NO PUBLISH; no remote effects' };
   const { command, env, syncDirectory } = capabilities;
@@ -134,7 +134,10 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       requireThat(path === 'user' || path.startsWith('installation/repositories?') || path === 'installation/repositories' || path === `users/${encodeURIComponent(env.NIGHTCREW_GITHUB_BOT_LOGIN ?? '')}` || path.startsWith(`repos/${repo.slug}/` ) || path === `repos/${repo.slug}`, 'GitHub endpoint outside repository');
       const args = ['api', '--hostname', 'github.com', '--method', method, path];
       for (const [k, v] of Object.entries(fields)) args.push(typeof v === 'string' ? '-f' : '-F', `${k}=${v}`);
-      if (method !== 'GET') assertOwned();
+      if (method !== 'GET') {
+        if (beforeWrite) await beforeWrite();
+        assertOwned();
+      }
       const text = await command('gh', args, root, ghEnv);
       return text ? JSON.parse(text) : null;
     };
@@ -166,6 +169,9 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       const found = await reconcile();
       if (found !== undefined) { receipt.effects[key] = { state: 'done', value: found }; await save(); return found; }
       requireThat(!receipt.effects[key], 'Ambiguous prior effect; unsafe retry blocked');
+      // Check before recording intent too: a known authorization veto should not
+      // reserve a remote effect that hasn't yet been dispatched.
+      if (beforeWrite) await beforeWrite();
       receipt.effects[key] = { state: 'pending' }; await save();
       assertOwned(); const value = await mutate();
       receipt.effects[key] = { state: 'done', value }; await save(); return value;
@@ -215,7 +221,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     requireThat(signal.kind !== 'pull-request' || repo.allowPrRepairs === true, 'Pull request repairs disabled');
     const worktree = await realpath(repair.worktree);
     requireThat(!inside(worktree, stateRoot), 'Receipt directory cannot be in candidate checkout');
-    const gitEnv: NodeJS.ProcessEnv = { PATH: env.PATH, SystemRoot: env.SystemRoot, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
+    const gitEnv: NodeJS.ProcessEnv = { PATH: env.PATH, SystemRoot: env.SystemRoot, HOME: dir, ...(beforeWrite ? { GIT_NO_REPLACE_OBJECTS: '1' } : {}), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
     const git = (args: string[], env = gitEnv) => command('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'core.fsmonitor=false', ...args], worktree, env);
     const branch = `nightcrew/${principal.id}/${digest(scope).slice(0, 32)}`;
     const baseBranch = repo.defaultBranch ?? info.default_branch;
@@ -288,8 +294,10 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       // Refuse old metadata rather than claiming a stale scan as this invocation.
       try { await lstat(taskFile); throw new Error('Preexisting scanner receipt; clean trusted scan workspace required'); }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+      if (beforeWrite) await beforeWrite();
       receipt.effects[scanKey] = { state: 'pending' }; await save();
       await checkCandidate();
+      if (beforeWrite) await beforeWrite();
       assertOwned();
       await command(scannerExecutable, [...config.scan.args, `-Dsonar.scanner.metadataFilePath=${taskFile}`, `-Dsonar.host.url=${sonar.toString().replace(/\/$/, '')}`, `-Dsonar.projectKey=${repo.sonarProject}`, `-Dsonar.branch.name=${branch}`, `-Dsonar.scm.revision=${repair.sha}`, '-Dsonar.working.directory=.scannerwork'], worktree, { ...gitEnv, SONAR_TOKEN: sonarToken }, config.scan.timeoutMs ?? 300_000);
       scan = receipt.effects[scanKey];
@@ -328,7 +336,8 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     }, async () => {
       await checkCandidate();
       const env = { ...gitEnv, GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_CONFIG_KEY_1: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`, GIT_CONFIG_KEY_2: 'http.followRedirects', GIT_CONFIG_VALUE_2: 'false' };
-      await assertOwned();
+      if (beforeWrite) await beforeWrite();
+      assertOwned();
       await git(['push', '--porcelain', `https://github.com/${repo.slug}.git`, `${repair.sha}:refs/heads/${branch}`], env);
       requireThat(await remoteRef(branch) === repair.sha, 'Staged branch mismatch');
       return repair.sha;

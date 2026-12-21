@@ -9,6 +9,7 @@ import { TriageFault } from './issue-triage-http.ts';
 import { triageReport, type TriagePorts } from './issue-triage-runtime.ts';
 import { Store, redact } from './store.ts';
 import { readPilotOutcome } from './pilot-outcome.ts';
+import { publishPilot, type PilotPublicationFixture } from './pilot-publication.ts';
 import { applyManualHandoff } from './pilot-handoff.ts';
 import { operatorStateDirectory, trustedStateDirectory } from './state-path.ts';
 import type { Command, Config, Kind } from './types.ts';
@@ -26,7 +27,8 @@ const triageConfigProof = new WeakMap<Config, { path: string; digest: string }>(
 export async function loadConfig(file: string): Promise<Config> {
   return readConfig(file, operatorStateDirectory);
 }
-async function readConfig(file: string, stateDirectory: (value: string) => string): Promise<Config> {
+async function readConfig(file: string, stateDirectory: (value: string) => string,
+  capture?: (path: string, contents: string) => void): Promise<Config> {
   const configPath = await realpath(resolve(file));
   const contents = await readFile(configPath, 'utf8');
   const raw: unknown = JSON.parse(contents);
@@ -78,11 +80,45 @@ async function readConfig(file: string, stateDirectory: (value: string) => strin
     config.triage = validateTriageConfig(config);
     triageConfigProof.set(config, { path: configPath, digest: hashTriage(contents) });
   }
+  capture?.(configPath, contents);
   return config;
 }
-export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; print?: (line: string) => void } = {}): Promise<void> {
+
+async function pilotPublish(flags: string[], fixture?: PilotPublicationFixture) {
+  const keys = ['pilot-config', 'config', 'base', 'candidate'];
+  const values = new Map<string, string>();
+  const usage = () => new Error('Usage: pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA');
+  if (flags.length !== 2 * keys.length) throw usage();
+  for (let i = 0; i < flags.length; i += 2) {
+    const flag = flags[i]!, key = flag.slice(2), value = flags[i + 1]!;
+    if (!flag.startsWith('--') || !keys.includes(key) || values.has(key) || !value || value.startsWith('--')) throw usage();
+    values.set(key, value);
+  }
+  async function load(key: string) {
+    let path = '', fingerprint = '';
+    const config = await readConfig(values.get(key)!, fixture ? trustedStateDirectory : operatorStateDirectory,
+      (loadedPath, contents) => { path = loadedPath; fingerprint = hashTriage(contents); });
+    return { config, path, binding: hashTriage(JSON.stringify([path, fingerprint, config])) };
+  }
+  try {
+    const pilot = await load('pilot-config'), publisher = await load('config');
+    if (pilot.path === publisher.path) return { status: 'blocked', reason: 'invalid-scope-or-pins' } as const;
+    const assertConfig = async () => {
+      if ((await load('pilot-config')).binding !== pilot.binding || (await load('config')).binding !== publisher.binding) {
+        throw new Error('Publication configuration changed');
+      }
+    };
+    return await publishPilot(pilot.config, publisher.config, { base: values.get('base')!, candidate: values.get('candidate')! }, { assertConfig, fixture });
+  } catch { return { status: 'blocked', reason: 'invalid-scope-or-pins' } as const; }
+}
+
+export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; pilotPublicationFixture?: PilotPublicationFixture; print?: (line: string) => void } = {}): Promise<void> {
   const print = options.print ?? console.log;
   const [action, ...flags] = args;
+  if (action === 'pilot-publish') {
+    print(redact({ event: 'pilot.publication-handoff', ...await pilotPublish(flags, options.pilotPublicationFixture) }));
+    return;
+  }
   if (action === 'pilot-handoff') {
     const [kind, ...rest] = flags;
     const keys = kind === 'approve' ? ['config', 'scenario', 'base', 'baseline'] :
@@ -118,7 +154,7 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     if (note) print(JSON.parse(redact(note)));
     return;
   }
-  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
+  if (!['run', 'report'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
   let file: string | undefined;
   let once = false;
   for (let i = 0; i < flags.length; i++) {
