@@ -2,9 +2,9 @@ import assert, { AssertionError } from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createWorkQueue, createWorkQueueSqliteEventStore } from '@future-agi/omega-core';
@@ -17,6 +17,7 @@ import type { Assessment, Config, Repair, RepairAttempt, Signal } from '../src/t
 
 // The hard-kill test can launch this file as the fixture worker without registering tests.
 const workerMode = process.argv[2] === '--pilot-fixture-worker';
+const recoveryPrefix = 'nightcrew-pilot-recovery-';
 const test = (workerMode ? () => {} : nodeTest) as typeof nodeTest;
 
 const repairAssessment: Assessment = {
@@ -508,11 +509,14 @@ test('pilot cannot verify a candidate with missing or cross-revision scenario ev
 });
 
 for (const restart of ['resume', 'drift'] as const) test(`pilot ${restart === 'resume' ? 'resumes a correction with its rejected proof' : 'blocks a saved correction when the harness fingerprint changes'}`, { timeout: 40_000 }, async () => {
-  const root = await mkdtemp(join(tmpdir(), 'nightcrew-pilot-recovery-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()), recoveryPrefix));
   const script = fileURLToPath(import.meta.url);
   const workers: ReturnType<typeof spawn>[] = [];
   const launch = (phase: string) => {
-    const child = spawn(process.execPath, [script, '--pilot-fixture-worker', root, phase], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    // Supply the private directory as a launch capability, never as argv text.
+    const child = spawn(process.execPath, [script, '--pilot-fixture-worker', phase], {
+      cwd: root, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
     workers.push(child);
     return child;
   };
@@ -583,8 +587,20 @@ for (const restart of ['resume', 'drift'] as const) test(`pilot ${restart === 'r
 });
 
 if (workerMode) {
-  const [, , , root, phase] = process.argv;
-  if (!root || (phase !== 'interrupt' && phase !== 'resume' && phase !== 'drift')) throw new Error('Invalid pilot test worker invocation');
+  const [, , , phase] = process.argv;
+  if (process.argv.length !== 4 || (phase !== 'interrupt' && phase !== 'resume' && phase !== 'drift')) {
+    throw new Error('Invalid pilot test worker invocation');
+  }
+  const root = process.cwd();
+  const entry = await lstat(root);
+  const uid = process.getuid?.();
+  const suffix = basename(root).slice(recoveryPrefix.length);
+  if (!entry.isDirectory() || relative(root, await realpath(root)) ||
+      relative(await realpath(tmpdir()), dirname(root)) || !basename(root).startsWith(recoveryPrefix) ||
+      suffix.length !== 6 || /[^a-z0-9]/i.test(suffix) ||
+      (uid !== undefined && (entry.uid !== uid || (entry.mode & 0o077) !== 0))) {
+    throw new Error('Invalid pilot test worker directory');
+  }
   const { f } = await pilotFixture(root, phase === 'interrupt' ? Date.now : () => Date.now() + 180_000);
   const forbidden = () => assert.fail('Completed or unapproved pilot stage ran again');
   if (phase !== 'interrupt') {
