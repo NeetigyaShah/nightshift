@@ -72,7 +72,7 @@ export function githubIssueDigests(repository: string, number: number, payload: 
   const labels = Array.isArray(payload.labels) ? payload.labels.map(l => object(l) ? l.name : l) : [];
   if (!labels.every(l => typeof l === 'string')) return undefined;
   const canonical = JSON.stringify(['nightcrew-sonar-issue-v1', repository.toLowerCase(), number, payload.state, payload.title,
-    payload.body ?? '', payload.updated_at, user, [...labels].sort()]);
+    payload.body ?? '', payload.updated_at, user, labels.sort((a, b) => a < b ? -1 : Number(a > b))]);
   return { open: payload.state === 'open', order, version: sha256(canonical), sourceRef: `sha256:${sha256(`source\n${canonical}`)}` };
 }
 

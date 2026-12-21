@@ -2,7 +2,7 @@
 
 **Active release: [#4 — Sonar remediation](https://github.com/NeetigyaShah/nightshift/issues/4).** #1–3 merged through PR #19. This integration combines #20–22 locally; it is not live qualification. #5 covers the authorized end-to-end campaign. #6–9 remain queued.
 
-Run one bounded tick with `node src/cli.ts case-run --triage-config TRIAGE --pilot-config PILOT --sonar-config SONAR`. Use three separate no-write configs with the same state name, checkout and repository. Pin the triage commit to the Sonar baseline and use history review `report`. Repeat until the issue has a supported bug decision, complete canonical history and independently reviewed finding. Duplicate, ambiguous and stale inputs hold. Do not switch a bound case to standalone pilot mode.
+Run one bounded tick with `node src/cli.ts case-run`. Provision `triage.json`, `pilot.json` and `sonar.json` in the private `serial-config` directory under `NIGHTCREW_STATE_ROOT` (default `~/.nightcrew-state`). CLI path overrides are refused. Use three separate no-write configs with the same state name, checkout and repository. Pin the triage commit to the Sonar baseline and use history review `report`. Repeat until the issue has a supported bug decision, complete canonical history and independently reviewed finding. Duplicate, ambiguous and stale inputs hold. Do not switch a bound case to standalone pilot mode.
 
 Use `node src/cli.ts case-history --config PILOT` for bounded same-issue decisions, earlier attempts and redacted investigator/inspector excerpts. No session exports or raw chat are ingested. History never grants authority. The bundled worker handles non-UI cases only.
 

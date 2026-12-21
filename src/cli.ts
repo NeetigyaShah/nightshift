@@ -120,13 +120,15 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
   const print = options.print ?? console.log;
   const [action, ...flags] = args;
   if (action === 'case-run') {
-    const args = parseArgs({ args: flags, options: { 'triage-config': { type: 'string' },
-      'pilot-config': { type: 'string' }, 'sonar-config': { type: 'string' } } }).values;
-    const paths = [args['triage-config'], args['pilot-config'], args['sonar-config']];
-    if (flags.length !== 6 || !paths.every(path => !!path)) throw new Error('Usage: case-run --triage-config PATH --pilot-config PATH --sonar-config PATH');
+    if (flags.length) throw new Error('Usage: case-run (no path arguments)');
+    const directory = operatorStateDirectory('serial-config');
+    const paths = ['triage.json', 'pilot.json', 'sonar.json'].map(name => resolve(directory, name));
     const pins = new Map<string, { path: string; digest: string }>();
     const load = (file: string) => readConfig(file, operatorStateDirectory, (path, text) => pins.set(file, { path, digest: hashTriage(text) }));
-    const [triage, pilot, sonar] = await Promise.all(paths.map(path => load(path!)));
+    const [triage, pilot, sonar] = await Promise.all(paths.map(async path => {
+      if (await realpath(path) !== path) throw new Error('Serial configuration must not be redirected');
+      return load(path);
+    }));
     if (new Set(Array.from(pins.values(), pin => pin.path)).size !== 3) throw new Error('Expected separate triage, pilot and Sonar configurations');
     const result = await runSerialCase({ triage, pilot, sonar }, async () => {
       for (const [file, pin] of pins) {
@@ -176,7 +178,7 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     if (note) print(JSON.parse(redact(note)));
     return;
   }
-  if (!['run', 'report', 'case-history'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | case-history --config PILOT | case-run --triage-config PATH --pilot-config PATH --sonar-config PATH | pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
+  if (!['run', 'report', 'case-history'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | case-history --config PILOT | case-run | pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
   let file: string | undefined;
   let once = false;
   for (let i = 0; i < flags.length; i++) {
