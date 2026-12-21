@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { openBroker, type Gateway } from './triage-worker-broker.ts';
+import { isCaseContext } from './case-history.ts';
 
 const hex = /^[a-f0-9]{64}(?![\s\S])/;
 const evidenceRef = /^sha256:[a-f0-9]{64}(?![\s\S])/;
@@ -74,6 +75,11 @@ export function workerRequest(t: Obj, bind: Binding, executable: unknown, caseRo
     const signal = obj(data.signal);
     if (signal.repo !== bind.repo || signal.issue !== bind.issue || signal.kind !== 'issue' || obj(signal.data ?? {}).evidenceWithdrawn === true ||
         obj(signal.data ?? {}).withdrawn === true) throw Error('Repair worker only accepts the approved issue');
+    // Case history is bounded, host-built data for this exact issue; anything else under that key is refused.
+    const context = obj(signal.data ?? {}).caseHistory;
+    if (context !== undefined && (!isCaseContext(context) || context.repo !== bind.repo || context.issue !== bind.issue)) {
+      throw Error('Repair worker case history not authorized');
+    }
     if (role === 'ask' || role === 'review') {
       if (data.base !== bind.base || (role === 'review' && !matches(data.sha, sha))) throw Error('Unpinned model request revision');
       return { role, data };
@@ -403,10 +409,36 @@ export type Contents = {
   // Returns the exact Git diff from a private index; does not edit the checkout.
   stage: (edits: Edit[]) => Promise<{ patch: string; apply: () => Promise<void>; discard: () => Promise<void> }>;
 };
-export async function runWorker(raw: Obj, request: WorkerRequest, bind: Binding, contents: Contents, command: Command) {
+// Caller holds model.flock for this repair root. Persist the random name before
+// creation, then the exact OCI id before start. Never enumerate or sweep by prefix.
+export async function recoverModelCalls(file: string, identity: string, runtime: {
+  launch: Launch; stop: (name: string, id?: string) => Promise<void>;
+}) {
+  const journal = attemptJournal(file, identity);
+  const previous = await journal.load();
+  const forget = async () => { await rm(file); await syncParent(file); };
+  if (previous) {
+    if (previous.completed || previous.prepared) throw Error('Unexpected build receipt in model owner journal');
+    await runtime.stop(previous.name, previous.id);
+    await forget();
+  }
+  const launch: Launch = async (name, role, input, prepared) => {
+    if (role === 'build') return runtime.launch(name, role, input, prepared);
+    const owner = await journal.start();
+    // Runtime returns only after confirmed teardown. On any failure leave the
+    // owner intact for idempotent reconciliation on the next locked dispatch.
+    const result = await runtime.launch(owner.name, role, input, owner.prepared);
+    await forget();
+    return result;
+  };
+  return { launch, stop: runtime.stop };
+}
+
+export async function runWorker(raw: Obj, request: WorkerRequest, bind: Binding, contents: Contents, command: Command, repairRoot: string) {
   fields(raw, ['repo', 'issue', 'project', 'executable', 'imageId', 'podmanHome', 'runtimeDir', 'gatewayUrl', 'model', 'gatewayTokenFile', 'vortexUrl', 'vortexTokenFile']);
   if (!sha.test(bind.base) || !bind.project || !Number.isSafeInteger(bind.issue) || bind.issue < 1) throw Error('Invalid operator repair binding');
-  const runtime = await createRuntime(raw, command);
+  const identity = hashText(JSON.stringify([bind.repo, raw.podmanHome, raw.runtimeDir]));
+  const runtime = await recoverModelCalls(join(repairRoot, 'model-owner.json'), identity, await createRuntime(raw, command));
   const vortex = async (patch?: string) => {
     if (raw.vortexUrl === undefined) throw Error('No protected Vortex proof route provisioned');
     return getVortex(https(raw.vortexUrl), await token(raw.vortexTokenFile), bind, patch);

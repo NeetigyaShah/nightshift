@@ -4,12 +4,13 @@ import { appendFileSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { prepareStateDirectory, runLogDirectory, stateIO } from './state-path.ts';
 import type { Signal } from './types.ts';
+import { redactUrlCredentials } from './pilot.ts';
 import type { AgentWorkflowCheckpoint } from '@future-agi/omega-core';
 
 export function redact(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
     if (/token|password|secret|authorization|credential/i.test(_key)) return '[redacted]';
-    return typeof item === 'string' ? item.replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]').replace(/(Bearer\s+)\S+/gi, '$1[redacted]').replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/g, '$1[redacted]@') : item;
+    return typeof item === 'string' ? redactUrlCredentials(item).replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]').replace(/\b((?:Basic|Bearer)\s+)\S+/gi, '$1[redacted]') : item;
   }) ?? 'null';
 }
 export function signalKey(signal: Signal): string {

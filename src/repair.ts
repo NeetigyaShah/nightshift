@@ -312,6 +312,74 @@ function requireCheck(receipt: Receipt, sha: string, description: string, route?
   if (receipt.code !== 0) throw new Error('Verification infrastructure failed');
   return scenario(receipt, sha, route);
 }
+const ROUTE_KEYS = ['sha', 'passed', 'failureKind', 'scenario', 'expected', 'observed', 'evidence', 'route'];
+const ROUTE_FIELD = 500;
+function bounded(x: unknown): string {
+  const v = text(x);
+  if (v.length > ROUTE_FIELD) throw new Error('Receipt field exceeds its bound');
+  return v;
+}
+/** A browser route passes only with a bounded receipt bound to this SHA and route whose observed result equals the expected one. */
+export function routeReceipt(value: unknown, sha: string, route: string): string {
+  const receipt = sandboxReceipt(value);
+  const result = object(receipt.result);
+  if (Object.keys(result).some(k => !ROUTE_KEYS.includes(k))) throw new Error('Unexpected route receipt field');
+  if (result.sha !== sha || result.route !== route) throw new Error('Route receipt is not bound to the exact SHA and route');
+  const id = bounded(result.scenario), expected = bounded(result.expected), observed = bounded(result.observed), evidence = bounded(result.evidence);
+  if (receipt.code === 1 && result.passed === false && result.failureKind === 'assertion') {
+    if (expected === observed) throw new Error('Route failure has no observed difference');
+    throw new CandidateRejected(`Browser verification failed: route ${route}: ${id} (expected ${expected}; observed ${observed})`);
+  }
+  if (receipt.code !== 0 || result.passed !== true || result.failureKind !== undefined || expected !== observed) {
+    throw new Error('Route not positively proven with matching expected and observed results');
+  }
+  return `route ${route}: ${id}: ${expected} / ${observed} [${evidence}]`;
+}
+/** The test-only overlay must fail by assertion on the pinned base; a pass or an infrastructure fault never proves the regression test. */
+export function overlayFailure(value: unknown, base: string): { scenario: string; line: string } {
+  const receipt = sandboxReceipt(value);
+  const result = object(receipt.result);
+  if (result.sha !== base) throw new Error('Overlay receipt is not bound to the pinned base');
+  const id = bounded(result.scenario), expected = bounded(result.expected), observed = bounded(result.observed), evidence = bounded(result.evidence);
+  if (receipt.code === 0 && result.passed === true) throw new CandidateRejected(`Regression test does not fail on the pinned base: ${id}`);
+  if (receipt.code !== 1 || result.passed !== false || result.failureKind !== 'assertion' || expected === observed) {
+    throw new Error('Overlay failure is not a reproducible assertion');
+  }
+  return { scenario: id, line: `${id}: ${expected} / ${observed} [${evidence}]` };
+}
+/** Porcelain -z status must list exactly the overlaid test files, unstaged, and nothing else. */
+export function requireOverlayOnly(statusZ: string, paths: string[]): void {
+  const seen = statusZ.split('\0').filter(Boolean).map(entry => {
+    const match = /^( M|\?\?) (.+)$/s.exec(entry);
+    if (!match) throw new Error('Unrelated or staged dirt on the base overlay');
+    return match[2]!;
+  });
+  if (new Set(seen).size !== seen.length || seen.length !== paths.length || !paths.every(p => seen.includes(p))) {
+    throw new Error('Base overlay is not exactly the regression test paths');
+  }
+}
+async function overlayStatus(root: string, base: string, paths: string[]): Promise<void> {
+  if ((await git(root, ['rev-parse', 'HEAD'])).trim() !== base) throw new Error('Overlay root moved from the pinned base');
+  requireOverlayOnly(await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']), paths);
+}
+async function overlayCheck(p: Policy, repo: RepoConfig, r: Policy['repos'][string], root: string, candidate: Repair,
+    fresh: string, paths: string[], temporary: string[]): Promise<{ scenario: string; line: string }> {
+  const dir = join(root, 'verify-' + randomUUID());
+  temporary.push(dir);
+  await snapshot(p, { ...repo, path: candidate.worktree }, candidate.base, dir);
+  for (const path of paths) {
+    if (!inScope(path, r.paths)) throw new Error('Regression test outside repair scope');
+    const target = join(dir, path);
+    await mkdir(dirname(target), { recursive: true });
+    const parent = relative(dir, await realpath(dirname(target)));
+    if (parent.startsWith('..') || isAbsolute(parent)) throw new Error('Overlay path escapes the base snapshot');
+    await writeFile(target, await git(fresh, ['show', `${candidate.sha}:${path}`]), { mode: 0o644 });
+  }
+  await overlayStatus(dir, candidate.base, paths);
+  const receipt = await check(p, dir, r.checks[0]!, candidate.base);
+  await overlayStatus(dir, candidate.base, paths);
+  return overlayFailure(receipt, candidate.base);
+}
 function scenario(receipt: Receipt, sha: string, route?: string): string {
   const result = object(receipt.result);
   if (result.sha !== sha || result.passed !== true || (route !== undefined && result.route !== route)) throw new Error('Scenario not positively proven at exact SHA');
@@ -329,10 +397,11 @@ export function requireApprovedScenario(actual: PilotScenario | undefined, appro
   if (!same(actual, approved)) throw new PilotApprovalChanged('Operator scenario does not match pilot preflight');
 }
 
-async function assertPilotBinding(config: Config, repo: RepoConfig, approved: PilotScenario) {
+export async function assertPilotBinding(config: Config, repo: RepoConfig, approved: PilotScenario, allowedPaths?: string[]) {
   try {
     const current = await policy(config, repo);
     requireApprovedScenario(await bindPilotScenario(config, repo, current.p, current.r), approved);
+    if (allowedPaths !== undefined && !same(allowedPaths, current.r.paths)) throw new Error('Approved repair scope changed');
   } catch (cause) {
     throw new PilotApprovalChanged('Could not revalidate the approved pilot scenario', { cause });
   }
@@ -646,15 +715,25 @@ export async function verify(config: Config, repo: RepoConfig, signal: Signal, a
       const green = await check(p, fresh, r.regression, candidate.sha);
       evidence.push(requireCheck(green, candidate.sha, 'Regression still fails', undefined, proof.scenario));
     }
-    for (const cmd of r.checks) {
+    let overlayScenario: string | undefined;
+    if (p.repairWorker !== undefined) {
+      // Bundled worker: the first protected independent check, not the existing repro, must prove the added tests.
+      const tests = regressionTestScope(r.regressionTestPaths, r.paths, true);
+      const missing = tests.filter(t => !files.includes(t));
+      if (missing.length) throw new CandidateRejected('Candidate did not change the required regression test: ' + missing.join(', '));
+      const overlay = await overlayCheck(p, repo, r, root, candidate, fresh, tests, temporary);
+      overlayScenario = overlay.scenario;
+      evidence.push(safe(`Test-only overlay [${tests.join(', ')}] failed on pinned base ${candidate.base}: ${overlay.line}`));
+    }
+    for (const [index, cmd] of r.checks.entries()) {
       const result = await check(p, fresh, cmd, candidate.sha);
-      evidence.push(safe(requireCheck(result, candidate.sha, 'Independent check failed')));
+      evidence.push(safe(requireCheck(result, candidate.sha, 'Independent check failed', undefined, index === 0 ? overlayScenario : undefined)));
     }
     if (ui) {
       if (!r.browser || !r.routes.length) throw new Error('Affected UI/shared paths lack browser coverage');
       for (const route of r.routes) {
         const result = await check(p, fresh, r.browser, candidate.sha, route);
-        evidence.push(safe(requireCheck(result, candidate.sha, 'Browser verification failed', route)));
+        evidence.push(safe(routeReceipt(result, candidate.sha, route)));
       }
     } else if (!spec) evidence.push(nonUi());
     const diff = await git(fresh, ['diff', candidate.base, candidate.sha, '--']);

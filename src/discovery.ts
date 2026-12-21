@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import { redactUrlCredentials } from './pilot.ts';
 import type { Config, RepoConfig, Signal, Kind, History, Command } from './types.ts';
 
 const LIMIT = 1024 * 1024;
@@ -10,10 +11,9 @@ type Obj = Record<string, any>;
 const object = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
 const text = (v: unknown): string => typeof v === 'string' ? v : '';
 function clean(v: unknown, max = 3000): string {
-  return text(v).replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]')
+  return redactUrlCredentials(text(v)).replace(/\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]')
     .replace(/\b(Bearer|Basic)\s+\S+/gi, '$1 [redacted]')
     .replace(/((?:token|password|secret|authorization|api[-_]?key)\s*[=:]\s*)[^\s,;]+/gi, '$1[redacted]')
-    .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/g, 'https://[redacted]@')
     .replace(/[\u0000-\u0008\u000b-\u001f]/g, '').slice(0, max);
 }
 // Preserve the existing UTF-16 order: locale-dependent ordering would change persisted delivery IDs.
@@ -81,7 +81,11 @@ async function issues(repo: RepoConfig, selected?: number): Promise<Signal[]> {
     ? await pages(repo, 'issues?state=open&sort=updated&direction=desc')
     : [object(await gh(repo, `repos/${repo.slug}/issues/${selected}`))];
   return rows.filter(r => (selected === undefined || (r.number === selected && r.state === 'open')) && !r.pull_request && !bot(r))
-    .map(r => signal(repo, 'issue', String(r.number), [r.updated_at, r.title, r.body], r.title, text(r.body), [`GitHub issue #${r.number}; updated ${r.updated_at}`, clean(r.body)], { issue: r.number, url: url(r.html_url) }));
+    .map(r => issueSignal(repo, r));
+}
+export function issueSignal(repo: RepoConfig, r: Obj): Signal {
+  return signal(repo, 'issue', String(r.number), [r.updated_at, r.title, r.body], r.title, text(r.body),
+    [`GitHub issue #${r.number}; updated ${r.updated_at}`, clean(r.body)], { issue: r.number, url: url(r.html_url) });
 }
 async function sonar(config: Config, repo: RepoConfig): Promise<Signal[]> {
   if (!repo.sonarProject || !config.sonarUrl) throw new Error('Sonar requires sonarProject and trusted sonarUrl');

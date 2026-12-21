@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { advanceSonarInventory as advance, beginSonarInventory as begin, restoreSonarInventory as restore,
   selectSonarFinding, type IntakeState } from './sonar-intake-evidence.ts';
 import { reviewSonarCase, saveSonarCaseLink, type CaseLink, type CaseLinkRefusal, type SonarCaseEvidence } from './sonar-case-admission.ts';
+import { productionCaseEvidence } from './sonar-case-reader.ts';
 import { linkedPilotInspection } from './sonar-pilot-inspection.ts';
 import type { Finding } from './sonar-remediation-evidence.ts';
 import { Store } from './store.ts';
@@ -14,6 +15,11 @@ const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9
 const sha = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{40}$/u.test(v) && !/^0+$/u.test(v);
 const path = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max &&
   v.split('/').every(p => /^[A-Za-z0-9_.-]+$/u.test(p) && !['.', '..', '.git'].includes(p.toLowerCase()));
+// Repository file paths may hold spaces and brackets (route files such as `[id].ts`); repo and
+// branch names keep the strict `path` grammar. Only separators, traversal and control bytes are refused.
+const filePath = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max &&
+  !/[\\:\u0000-\u001f\u007f]/u.test(v) &&
+  v.split('/').every(p => p.length > 0 && p.trim() === p && !['.', '..', '.git'].includes(p.toLowerCase()));
 const digest = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 class Fault extends Error {
   readonly status: number;
@@ -25,7 +31,7 @@ export function validateSonarIntakeConfig(config: Config) {
   const repo = config.repos[0];
   const base = typeof config.sonarUrl === 'string' ? URL.parse(config.sonarUrl) : null;
   if (!object(mode) || Object.keys(mode).some(k => !['branch', 'baselineSha', 'rule', 'path'].includes(k)) ||
-      !path(mode.branch, 160) || !path(mode.path, 240) || !sha(mode.baselineSha) || !token(mode.rule) ||
+      !path(mode.branch, 160) || !filePath(mode.path, 240) || !sha(mode.baselineSha) || !token(mode.rule) ||
       !/^[\w.-]+:[\w.-]+$/u.test(mode.rule) || /security/i.test(mode.rule.split(':')[0]!) ||
       config.publish === true || config.pilot !== undefined || config.triage !== undefined ||
       Object.keys(config).some(k => !['sonarIntake', 'repos', 'stateDir', 'publish', 'intervalMs', 'sonarUrl'].includes(k)) ||
@@ -142,7 +148,7 @@ function client(scope: Scope, ports: SonarIntakePorts) {
             (row.branch !== undefined && row.branch !== branch) || (exact ? row.key !== exact : row.rule !== scope.rule) ||
             typeof row.updateDate !== 'string' || row.updateDate.length > 35 || !Number.isFinite(Date.parse(row.updateDate))) return invalid();
         const component = row.component, file = components.get(component)?.path;
-        if (!path(file, 240) || component !== `${project}:${file}` || component.length > 320) return invalid();
+        if (!filePath(file, 240) || component !== `${project}:${file}` || component.length > 320) return invalid();
         const line = row.line === undefined || row.line === null ? null : row.line;
         if (line !== null && (typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1)) return invalid();
         const type = row.type;
@@ -182,9 +188,21 @@ function client(scope: Scope, ports: SonarIntakePorts) {
   };
 }
 
-const handoffMissing = 'issue-3-worker-to-publisher-handoff-missing';
+const handoffMissing = 'separate-repair-and-publication-approval-required';
+type Excluded = { ref: string; reason: string };
+const maxExcluded = 100;
+// Bounded, deterministic (sorted by ref) so a restart replay reproduces the same report.
+function exclusions(excluded: readonly Excluded[] = []) {
+  const byReason: Record<string, number> = {};
+  for (const e of excluded) byReason[e.reason] = (byReason[e.reason] ?? 0) + 1;
+  const items = excluded.map(({ ref, reason }) => ({ ref, reason })).sort((a, b) => a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0)
+    .slice(0, maxExcluded);
+  return { total: excluded.length, truncated: excluded.length > items.length,
+    byReason: Object.fromEntries(Object.entries(byReason).sort(([a], [b]) => a < b ? -1 : 1)), items };
+}
 function report(scope: Scope, state?: IntakeState, reason = 'not-run', selected?: Finding, terminal = false,
-  caseLink: CaseLink | null = null, caseLinkRefusal: CaseLinkRefusal | null = selected ? 'evidence-unavailable' : null) {
+  caseLink: CaseLink | null = null, caseLinkRefusal: CaseLinkRefusal | null = selected ? 'evidence-unavailable' : null,
+  excluded?: readonly Excluded[]) {
   const first = state?.pages[0];
   return { mode: 'sonar-intake-read-only', authority: 'none', status: state?.status === 'collecting' && reason === 'ready-for-page' ||
     state?.status === 'confirming' && reason === 'awaiting-final-snapshot' ? 'collecting' : 'held', reason, terminal,
@@ -194,7 +212,7 @@ function report(scope: Scope, state?: IntakeState, reason = 'not-run', selected?
       pagesSaved: state?.pages.length ?? 0, findingsSaved: state?.pages.reduce((n, p) => n + p.findings.length, 0) ?? 0,
       total: first?.total ?? null, nextPage: state?.nextPage ?? null },
     selected: selected ? { key: selected.key, line: selected.line, ref: selected.ref, version: selected.version } : null,
-    caseLink, caseLinkRefusal };
+    caseLink, caseLinkRefusal, exclusions: exclusions(excluded) };
 }
 type Report = ReturnType<typeof report>;
 export function sonarIntakeReport(config: Config) {
@@ -203,9 +221,16 @@ export function sonarIntakeReport(config: Config) {
   try {
     const saved = store.sonarIntake<Report>(scope.key)?.report;
     if (!saved) return report(scope);
-    const caseLink = saved.caseLink ?? null;
-    return { ...saved, caseLink,
-      caseLinkRefusal: saved.caseLinkRefusal ?? (saved.selected && !caseLink ? 'evidence-unavailable' : null),
+    // A reported link is only a claim: it must still match its durable pin for this exact finding ref.
+    const pinned = saved.caseLink && saved.selected && !!store.db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sonar_case_link'").get() &&
+      !!store.db.prepare(`SELECT 1 FROM sonar_case_link WHERE instance=? AND project=? AND finding_key=? AND finding_ref=? AND case_id=?`)
+        .get(scope.identity.instance, scope.identity.project, saved.selected.key, saved.selected.ref, saved.caseLink.canonicalCase);
+    const caseLink = pinned ? saved.caseLink : null;
+    return { ...saved, caseLink, exclusions: saved.exclusions ?? exclusions(),
+      blockers: caseLink ? [handoffMissing] : ['independent-same-cause-and-canonical-authority-unavailable', handoffMissing],
+      caseLinkRefusal: caseLink ? null : saved.caseLink ? 'canonical-case-unverified'
+        : saved.caseLinkRefusal ?? (saved.selected ? 'evidence-unavailable' : null),
       ...(caseLink && saved.selected ? { pilotInspection: linkedPilotInspection(config.stateDir, scope.identity.project, {
         repository: scope.identity.repository, issue: caseLink.issueNumber, caseId: caseLink.canonicalCase, base: scope.identity.sha,
       }) } : {}) };
@@ -213,14 +238,15 @@ export function sonarIntakeReport(config: Config) {
   finally { store.close(); }
 }
 
-async function tick(store: Store, scope: Scope, ports: SonarIntakePorts): Promise<void> {
+async function tick(store: Store, scope: Scope, ports: SonarIntakePorts, config: Config): Promise<void> {
   const saved = store.sonarIntake<Report>(scope.key);
   if (saved?.report.terminal) return;
   let state = saved?.checkpoint ? restore({ ...scope.identity, analysisId: saved.report.identity.analysisId }, saved.checkpoint) : undefined;
   if (state?.retryAt != null && state.retryAt > Date.now()) return;
+  let excluded: readonly Excluded[] | undefined;
   const save = (reason: string, selected?: Finding, terminal = false, refusal?: CaseLinkRefusal) => {
     store.saveSonarIntake(scope.key, saved?.generation, state ? JSON.stringify(state) : null,
-      report(scope, state, reason, selected, terminal, null, refusal));
+      report(scope, state, reason, selected, terminal, null, refusal, excluded));
   };
   const sonar = client(scope, ports);
   try {
@@ -238,6 +264,7 @@ async function tick(store: Store, scope: Scope, ports: SonarIntakePorts): Promis
     const selection = selectSonarFinding(complete, before, { rules: [scope.rule], impacts: eligibleImpacts, paths: [scope.path] });
     if (selection.status === 'held') { save(selection.reason); return; }
     const selected = selection.selected;
+    excluded = selection.excluded;
     if (selected) {
       const recheckFinding = async () => {
         const current = (await sonar.issues(before, 1, selected.key)).findings[0];
@@ -249,15 +276,17 @@ async function tick(store: Store, scope: Scope, ports: SonarIntakePorts): Promis
         }
       };
       await recheckFinding();
-      if (saved && ports.fixtureState === true && ports.caseEvidence) {
+      // Only a fixture run may inject evidence, and it never falls back to the production reader.
+      const evidence = ports.fixtureState === true ? ports.caseEvidence : productionCaseEvidence(config);
+      if (saved && evidence) {
         const reviewed = await reviewSonarCase(store, { repository: before.repository, base: before.sha,
           instance: before.instance, project: before.project, sourceRef: selected.ref,
           finding: { id: selected.key, analysis: before.analysisId, version: selected.version, state: 'open', order: saved.generation } },
-        ports.caseEvidence, recheckFinding);
+        evidence, recheckFinding);
         state = complete;
         if ('reason' in reviewed) save(handoffMissing, selected, false, reviewed.reason);
         else saveSonarCaseLink(store, scope.key, saved.generation, JSON.stringify(complete), reviewed,
-          (link, refusal) => report(scope, complete, handoffMissing, selected, false, link, refusal));
+          (link, refusal) => report(scope, complete, handoffMissing, selected, false, link, refusal, excluded));
         return;
       }
     }
@@ -265,6 +294,7 @@ async function tick(store: Store, scope: Scope, ports: SonarIntakePorts): Promis
     save(selected ? handoffMissing : 'no-eligible-finding', selected ?? undefined);
   } catch (err) {
     if (!(err instanceof Fault)) throw err;
+    excluded = undefined; // A revoked or interrupted inventory reports no exclusions.
     if (state && (err.status === 429 || err.status >= 500)) {
       state = advance(state, { kind: 'provider-error', status: err.status }, Date.now());
       save(state.reason, undefined, state.status === 'held');
@@ -277,7 +307,7 @@ export async function runSonarIntake(config: Config, once: boolean, ports: Sonar
   const store = new Store(config.stateDir);
   try {
     do {
-      await tick(store, scope, ports);
+      await tick(store, scope, ports, config);
       if (!once) await new Promise(resolve => setTimeout(resolve, config.intervalMs ?? 60_000));
     } while (!once);
   } finally { store.close(); }

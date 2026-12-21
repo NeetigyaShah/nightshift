@@ -1,6 +1,12 @@
 # NightCrew · start here
 
-**Active release: [#3 — isolated repair](https://github.com/NeetigyaShah/nightshift/issues/3).** [#1](https://github.com/NeetigyaShah/nightshift/issues/1) merged in PR #11 (`8233cc0`) and [#2](https://github.com/NeetigyaShah/nightshift/issues/2) in PRs #12–#17 (`b69f4d3`). Live proof for both is carried by #5. Build only the active feature until a maintainer can use it independently. The label `ready-for-agent` means specified, not cleared to start out of order.
+**Active release: [#4 — Sonar remediation](https://github.com/NeetigyaShah/nightshift/issues/4).** #1–3 merged through PR #19. This integration combines #20–22 locally; it is not live qualification. #5 covers the authorized end-to-end campaign. #6–9 remain queued.
+
+Run one bounded tick with `node src/cli.ts case-run --triage-config TRIAGE --pilot-config PILOT --sonar-config SONAR`. Use three separate no-write configs with the same state name, checkout and repository. Pin the triage commit to the Sonar baseline and use history review `report`. Repeat until the issue has a supported bug decision, complete canonical history and independently reviewed finding. Duplicate, ambiguous and stale inputs hold. Do not switch a bound case to standalone pilot mode.
+
+Use `node src/cli.ts case-history --config PILOT` for bounded same-issue decisions, earlier attempts and redacted investigator/inspector excerpts. No session exports or raw chat are ingested. History never grants authority. The bundled worker handles non-UI cases only.
+
+Provision private `sonar-cause.json` and `sonar-remediation-policy.json` under the resolved state directory using the schemas in `src/sonar-case-reader.ts` and `src/sonar-remediation-reader.ts`. Independently review the issue/finding identity and the exact candidate diff. Provide authenticated GitHub and Sonar reads. `case-run` cannot publish: use the separately approved `pilot-publish` handoff. A linked case requires matching live analysis and gate evidence; missing evidence does not authorize generic publication.
 
 New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 

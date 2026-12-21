@@ -8,7 +8,9 @@ import { discover, history } from './discovery.ts';
 import { assess, preflightPilot, repair, verify } from './repair.ts';
 import { admittedBaseline, observation, pilotDisposition, pilotEvidenceRef, pilotEvidenceText, pilotScenario, pilotVerificationEvidence, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
 import { publish } from './publisher.ts';
-import { Store } from './store.ts';
+import { Store, pilotCaseId } from './store.ts';
+import { isDeepStrictEqual } from 'node:util';
+import { buildCaseContext, type CaseContext } from './case-history.ts';
 import { runIssueTriage, type TriagePorts } from './issue-triage-runtime.ts';
 import { runSonarIntake, type SonarIntakePorts } from './sonar-intake-runtime.ts';
 import type { Assessment, Config, History, PublishResult, Repair, RepoConfig, Signal, Verification } from './types.ts';
@@ -95,7 +97,7 @@ function assessment(value: Assessment): Assessment {
   if (value.canonicalIssue !== undefined && (!Number.isSafeInteger(value.canonicalIssue) || value.canonicalIssue <= 0)) throw new Error('Invalid canonical issue');
   return value;
 }
-export async function run(config: Config, options: { once?: boolean; services?: Services; store?: Store; queue?: WorkQueue; triagePorts?: TriagePorts; sonarIntakePorts?: SonarIntakePorts } = {}): Promise<void> {
+export async function run(config: Config, options: { once?: boolean; services?: Services; store?: Store; queue?: WorkQueue; triagePorts?: TriagePorts; sonarIntakePorts?: SonarIntakePorts; serialBinding?: { scope: string } } = {}): Promise<void> {
   if (config.sonarIntake !== undefined) return runSonarIntake(config, options.once === true, options.sonarIntakePorts);
   if (config.triage !== undefined) {
     if (config.pilot) throw new Error('Pilot and triage must use separate runs');
@@ -112,13 +114,14 @@ export async function run(config: Config, options: { once?: boolean; services?: 
   } else await readiness(config);
   const accept = (signal: Signal) => !pilot || (signal.kind === 'issue' && signal.issue === pilot.issue &&
     signal.repo.toLowerCase() === pilotRepo!.slug.toLowerCase());
-  const kind = pilot ? 'pilot-case' : 'case';
+  const kind = pilot && options.serialBinding ? `serial:${pilotCaseId(pilot.repo, pilot.issue)}` : pilot ? 'pilot-case' : 'case';
   const store = options.store ?? new Store(config.stateDir);
   const queue = options.queue ?? createWorkQueue({ eventStore: createWorkQueueSqliteEventStore({ databasePath: join(config.stateDir, 'queue.sqlite') }), leaseVisibilityMs: visibility });
   const worker = randomUUID();
   async function handoff(): Promise<void> {
     for (const item of store.pending(!!pilot)) {
       if (!accept(store.signal(item.id))) continue;
+      if (pilot && !isDeepStrictEqual(store.output(item.id, 'serial-sonar'), options.serialBinding)) continue;
       await queue.enqueue({ idempotencyKey: `${item.id}:${item.generation}`, kind, maxAttempts: pilot ? 3 : 1, payload: { caseId: item.id, generation: item.generation } });
     }
   }
@@ -126,6 +129,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     const state = store.state(id);
     if (!state || state.generation !== generation || state.status === 'done' || state.due > Date.now()) return;
     const signal = store.signal(id);
+    if (pilot && !isDeepStrictEqual(store.output(id, 'serial-sonar'), options.serialBinding)) throw new Error('Serial case requires its original workflow');
     if (id.startsWith('pilot-') !== !!pilot || !accept(signal)) throw new Error('Case is outside the selected workflow scope');
     const repo = config.repos.find(candidate => candidate.slug.toLowerCase() === signal.repo.toLowerCase());
     if (!repo) throw new Error('Case repository is not authorized');
@@ -153,13 +157,31 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         if (!canonical) throw new Error('Canonical issue already has an active repair');
       }
     };
+    // Exact repo/issue triage, history and earlier-attempt context, fixed when the history stage first runs. A case that
+    // reached assessment without it (legacy checkpoint) keeps its original proof identity and never gains it later.
+    // The inspector alone also sees this case's earlier finished inspections, which never feed a proof key.
+    const caseSignal = (round?: number): Signal => {
+      const saved = store.output<CaseContext | null>(id, 'case-history');
+      if (saved === undefined || !signal.issue) return signal;
+      const context = round === undefined ? saved : buildCaseContext(store.db, repo.slug, signal.issue, { current: id, before: round });
+      const sonarFinding = options.serialBinding && store.output(id, 'serial-finding');
+      return context || sonarFinding ? { ...signal, data: { ...signal.data,
+        ...(context && { caseHistory: context }), ...(sonarFinding ? { sonarFinding } : {}) } } : signal;
+    };
     const stages: Record<string, () => Promise<unknown>> = {
-      history: () => stage('history', () => ['config', 'incident', 'alert', 'flaky', 'dependency'].includes(signal.kind) ? Promise.resolve({ related: [], merges: [], priorFixes: [] }) : services.history(config, repo, signal), value => {
+      history: () => stage('history', async () => {
+        const found = ['config', 'incident', 'alert', 'flaky', 'dependency'].includes(signal.kind) ? { related: [], merges: [], priorFixes: [] } : await services.history(config, repo, signal);
+        if (signal.kind === 'issue' && signal.issue) {
+          assertOwned();
+          store.save(id, 'case-history', buildCaseContext(store.db, repo.slug, signal.issue, { current: id }) ?? null);
+        }
+        return found;
+      }, value => {
         if (!value || !Array.isArray(value.related) || !Array.isArray(value.merges) || !Array.isArray(value.priorFixes)) throw new Error('Invalid history');
         return value;
       }),
       assess: async () => {
-        const result = await stage('assessment', () => services.assess(config, repo, signal, store.output<History>(id, 'history')!), assessment);
+        const result = await stage('assessment', () => services.assess(config, repo, caseSignal(), store.output<History>(id, 'history')!), assessment);
         acquireCanonical(result);
         return result;
       },
@@ -171,7 +193,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
           // repair owns the durable broker journal and proves reconciliation before resuming.
           assertOwned();
           if (!store.output(id, 'repair-intent')) store.save(id, 'repair-intent', { time: new Date().toISOString() });
-          return services.repair(config, repo, signal, store.output<History>(id, 'history')!, a, id);
+          return services.repair(config, repo, caseSignal(), store.output<History>(id, 'history')!, a, id);
         }, value => {
           if (!value || !value.base || !value.sha || !value.worktree) throw new Error('Invalid repair output');
           return value;
@@ -180,7 +202,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
       verify: async () => {
         const a = assessment(store.output<Assessment>(id, 'assessment')!);
         if (a.disposition !== 'repair') return { skipped: true };
-        return stage('verification', () => services.verify(config, repo, signal, a, store.output<Repair>(id, 'repair')!), value => {
+        return stage('verification', () => services.verify(config, repo, caseSignal(), a, store.output<Repair>(id, 'repair')!), value => {
           if (!value || typeof value.passed !== 'boolean' || typeof value.reason !== 'string' || !Array.isArray(value.evidence)) throw new Error('Invalid verification');
           return value;
         });
@@ -271,7 +293,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         return { related: result.related.length, merges: result.merges.length };
       },
       investigator: async () => {
-        const result = await stage('assessment', () => services.assess(config, repo, signal, store.output<History>(id, 'history')!, approved), validatePilotAssessment);
+        const result = await stage('assessment', () => services.assess(config, repo, caseSignal(), store.output<History>(id, 'history')!, approved), validatePilotAssessment);
         acquireCanonical(result);
         assertOwned();
         if (result.baseline) store.log('pilot.baseline', result.baseline, id);
@@ -291,7 +313,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
           if (!verification.retryable || verification.passed) throw new Error('Correction not authorized by the inspector');
           previous = { candidate, verification };
         }
-        const candidate = await stage(`repair-${round}`, () => services.repair(config, repo, signal,
+        const candidate = await stage(`repair-${round}`, () => services.repair(config, repo, caseSignal(),
           store.output<History>(id, 'history')!, a, id, { number: round, previous }, approved), validatePilotCandidate);
         return { candidate: candidate.sha };
       };
@@ -299,7 +321,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         const a = validatePilotAssessment(store.output<PilotAssessment>(id, 'assessment')!);
         admittedBaseline(a, approved!);
         const candidate = validatePilotCandidate(store.output<Repair>(id, `repair-${round}`)!);
-        const verdict = await stage(`verification-${round}`, () => services.verify(config, repo, signal, a, candidate, approved),
+        const verdict = await stage(`verification-${round}`, () => services.verify(config, repo, caseSignal(round), a, candidate, approved),
           value => validatePilotVerification(value, candidate));
         assertOwned();
         store.log('pilot.inspection', { attempt: round, candidate: candidate.sha, passed: verdict.passed,

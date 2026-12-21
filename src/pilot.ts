@@ -66,7 +66,7 @@ export function admittedBaseline(value: PilotAssessment, scenario: PilotScenario
   return base;
 }
 
-function redactUrlCredentials(value: string): string {
+export function redactUrlCredentials(value: string): string {
   const chunks: string[] = [];
   let authority = -1, at = -1, copied = 0;
   const finishAuthority = () => {

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { attemptJournal, reconcileAttempt, type Binding } from '../src/repair-worker-linux.ts';
+import { attemptJournal, reconcileAttempt, recoverModelCalls, type Binding, type Launch } from '../src/repair-worker-linux.ts';
 
 const bind: Binding = { repo: 'fixture/books', issue: 3, project: 'books', base: 'a'.repeat(40), scope: ['src/count.ts', 'src/other.ts'] };
 const receipt = { session_id: 'sess_recovery', outcome: { status: 'completed' }, exit_classification: 'success',
@@ -67,6 +67,27 @@ test('a completed journal replays its receipt only for the same project, and onl
   await attempt.complete();
   assert.deepEqual(await reconcileAttempt(f.journal(), f.stop, bind, f.worktree), receipt);
   await assert.rejects(reconcileAttempt(f.journal(), f.stop, { ...bind, project: 'other' }, f.worktree), /Invalid durable worker result/);
+});
+
+for (const role of ['preflight', 'ask', 'review'] as const) test(`restart reconciles only the recorded ${role} owner`, async t => {
+  const f = fixture(t);
+  const file = join(f.worktree, 'owner.json');
+  const events: string[] = [];
+  let owned = '';
+  const launch: Launch = async (name, _role, _input, prepared) => {
+    owned = name;
+    await prepared!('e'.repeat(64));
+    throw Error('interrupted');
+  };
+  const runtime = { launch, stop: async (name: string, id?: string) => { events.push(`${name}:${id}`); } };
+  const active = await recoverModelCalls(file, 'original', runtime);
+  await assert.rejects(active.launch('untrusted', role, ''), /interrupted/);
+  assert.match(owned, /^nc-repair-/);
+  await assert.rejects(recoverModelCalls(file, 'different', runtime), /Mismatched/);
+  assert.deepEqual(events, []);
+  await recoverModelCalls(file, 'original', runtime);
+  await recoverModelCalls(file, 'original', runtime);
+  assert.deepEqual(events, [`${owned}:${'e'.repeat(64)}`]);
 });
 
 test('a journal cannot be silently replaced by a second dispatch', async t => {

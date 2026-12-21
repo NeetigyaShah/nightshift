@@ -97,7 +97,7 @@ function scan(v: unknown): v is Scan {
 }
 function finding(v: unknown): v is Finding {
   return object(v) && token(v.key) && token(v.rule) && token(v.impact) && typeof v.component === 'string' && v.component.length <= 320 &&
-    v.component.length > 0 && !/[^A-Za-z0-9_./:\[\] -]/u.test(v.component) && path(v.path) &&
+    v.component.length > 0 && !/[^A-Za-z0-9_./:\[\]() -]/u.test(v.component) && path(v.path) &&
     (v.line === null || (typeof v.line === 'number' && Number.isSafeInteger(v.line) && v.line > 0)) &&
     (v.context === null || hex(v.context, 64)) && hex(v.version, 64) && evidenceRef(v.ref) &&
     (v.status === 'open' || v.status === 'accepted' || v.status === 'false-positive' || v.status === 'resolved');

@@ -2,8 +2,9 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath, mkdir, mkdtemp, readFile, rm, rename, writeFile } from 'node:fs/promises';
 import { resolve, relative, join, isAbsolute, dirname } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { runWorker, sourcePath, workerRequest, workerRoles, type Binding, type Contents } from './repair-worker-linux.ts';
+import { withRepairLock } from './repair-lock.ts';
 
 const LIMIT = 128 * 1024;
 const SHA = /^[a-f0-9]{40}$/;
@@ -151,7 +152,43 @@ function workerContents(root: string, caseRoot: string, bind: Binding, revision:
   };
 }
 
-export async function execute(request: unknown, underRepairLock = false): Promise<unknown> {
+const SCALAR = /^(?:true|false|0|-?[1-9][0-9]{0,5})(?![\s\S])/;
+const MEASUREMENT = /^(?:true|false|0|-?[1-9][0-9]{0,5})\n?(?![\s\S])/;
+/** Pilot policy arguments: [protected runner, scenario id, pinned expected scalar]. */
+function pilotAssertion(args: string[]) {
+  const [runner, id, expected] = args;
+  if (args.length !== 3 || !runner?.startsWith('/usr/') || !/^[a-z][a-z0-9-]{0,63}(?![\s\S])/.test(id) || !SCALAR.test(expected)) {
+    throw Error('Pilot regression requires fixed assertion arguments');
+  }
+  return { runner, id, expected };
+}
+/** The runner is never told the expected value; it can only measure. */
+export function pilotRunnerArgs(args: string[]) {
+  const { runner, id } = pilotAssertion(args);
+  return [runner, id];
+}
+/**
+ * The runner's whole stdout is one JSON boolean or bounded integer and it exits 0 whenever it
+ * measured, even on a mismatch. Objects, strings, claimed verdicts and nonzero exits are refused.
+ * The broker alone compares the measurement with the pinned expected value and builds the evidence
+ * digest over sha, scenario, expected, observed, the receipt exit code and the verdict.
+ */
+export function pilotRegressionVerdict(stdout: string, runnerCode: number, sha: string, args: string[]) {
+  const { id, expected } = pilotAssertion(args);
+  if (runnerCode !== 0 || !SHA.test(sha) || stdout.length > 16 || !MEASUREMENT.test(stdout)) throw Error('Runner evidence mismatch');
+  const observed = stdout.replace(/\n$/, '');
+  const passed = observed === expected, code = passed ? 0 : 1;
+  const failureKind = passed ? undefined : 'assertion';
+  const evidence = 'sha256:' + digest({ sha, scenario: id, expected, observed, code, receipt: { passed, failureKind: failureKind ?? null } });
+  return { code, result: { sha, passed, ...(failureKind ? { failureKind } : {}), scenario: id, expected, observed, evidence } };
+}
+
+/** Serializes all model dispatch for one case root; the lock is held by this process until `work` settles. */
+export function underModelLock<T>(repairRoot: string, work: () => Promise<T>): Promise<T> {
+  return withRepairLock(join(repairRoot, 'model.flock'), work);
+}
+
+export async function execute(request: unknown): Promise<unknown> {
   if (process.platform !== 'linux') throw Error('Linux confinement required');
   const t = object(request);
   const state = await canonical(t.stateDir);
@@ -192,28 +229,21 @@ export async function execute(request: unknown, underRepairLock = false): Promis
     if (role === 'preflight' ? root !== source : role === 'reconcile' ? root !== repairRoot :
         !inside(repairRoot, root) || (role === 'ask' && !/^baseline-[\w-]{1,100}$/.test(relative(repairRoot, root))) ||
         (role === 'review' && !/^verify-[\w-]{1,100}$/.test(relative(repairRoot, root)))) throw Error('Unowned model role checkout');
-    const modelLock = join(repairRoot, 'model.flock');
-    if (!underRepairLock) {
-      const out = await run('/usr/bin/flock', ['--exclusive', '--nonblock', '--no-fork', modelLock,
-        process.execPath, fileURLToPath(import.meta.url), 'nightcrew-v1', '--under-repair-lock'], '/', JSON.stringify(t), 280_000);
-      if (out.code !== 0) throw Error('Repair worker unavailable or attempt needs reconciliation');
-      return JSON.parse(out.stdout);
-    }
-    // The argument only says the caller intends to hold the lock. A competing nonblocking
-    // lock attempt must be refused, otherwise direct invocation would bypass serialization.
-    const probe = await run('/usr/bin/flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '73', modelLock, '/bin/true'], '/', '', 5_000);
-    if (probe.code !== 73) throw Error('Repair worker lock is not held');
-    if (task.worktree) {
-      if (await canonical(task.worktree) !== task.worktree) throw Error('Invalid case path');
-      const checkpoint = object(JSON.parse(await readFile(task.worktree + '.json', 'utf8')));
-      const proof = object(JSON.parse(await readFile(join(repairRoot, task.key + '.json'), 'utf8')));
-      const baseline = object(proof.baseline);
-      if (checkpoint.phase !== 'started' || checkpoint.key !== task.key || checkpoint.worktree !== task.worktree || proof.key !== task.key ||
-          proof.base !== bind.base || JSON.stringify(proof.scope) !== JSON.stringify(bind.scope) || baseline.sha !== bind.base ||
-          baseline.outcome !== 'assertion-failed' || baseline.expected === baseline.observed) throw Error('Worker attempt not admitted');
-    }
-    const revision = role === 'review' ? text(task.data?.sha) : bind.base;
-    return receipt(0, await runWorker(raw, task, bind, workerContents(root, repairRoot, bind, revision), run));
+    // Ownership is the actual flock held for the whole dispatch, checkpoint validation included.
+    // A busy lock or unproven acquisition/release fails closed; no caller-supplied flag is trusted.
+    return underModelLock(repairRoot, async () => {
+      if (task.worktree) {
+        if (await canonical(task.worktree) !== task.worktree) throw Error('Invalid case path');
+        const checkpoint = object(JSON.parse(await readFile(task.worktree + '.json', 'utf8')));
+        const proof = object(JSON.parse(await readFile(join(repairRoot, task.key + '.json'), 'utf8')));
+        const baseline = object(proof.baseline);
+        if (checkpoint.phase !== 'started' || checkpoint.key !== task.key || checkpoint.worktree !== task.worktree || proof.key !== task.key ||
+            proof.base !== bind.base || JSON.stringify(proof.scope) !== JSON.stringify(bind.scope) || baseline.sha !== bind.base ||
+            baseline.outcome !== 'assertion-failed' || baseline.expected === baseline.observed) throw Error('Worker attempt not admitted');
+      }
+      const revision = role === 'review' ? text(task.data?.sha) : bind.base;
+      return receipt(0, await runWorker(raw, task, bind, workerContents(root, repairRoot, bind, revision), run, repairRoot));
+    });
   }
   if (role === 'snapshot') {
     const src = await canonical(t.source);
@@ -261,7 +291,13 @@ export async function execute(request: unknown, underRepairLock = false): Promis
     if ((await git(root, ['rev-parse', 'HEAD'])).trim() !== t.sha) throw Error('SHA mismatch');
     const route = role === 'browser' ? text(t.route) : undefined;
     if (route !== undefined && !array(repo.routes).includes(route)) throw Error('Route not authorized');
-    const r = await sandbox(root, undefined, file, args, false, timeout, route, text(t.sha));
+    const pinned = role === 'check' && policy.repairWorker !== undefined && JSON.stringify(normalized(repo.regression)) === JSON.stringify(normalized(cmd));
+    const r = await sandbox(root, undefined, file, pinned ? pilotRunnerArgs(args) : args, false, timeout, route, text(t.sha));
+    // The pinned pilot regression is judged from a bounded scalar; other commands keep the legacy contract.
+    if (pinned) {
+      const verdict = pilotRegressionVerdict(r.stdout, r.code, text(t.sha), args);
+      return receipt(verdict.code, verdict.result);
+    }
     const result = object(JSON.parse(r.stdout));
     if (result.sha !== t.sha || result.passed !== (r.code === 0) || (r.code !== 0 && (r.code !== 1 || result.failureKind !== 'assertion')) || (route !== undefined && result.route !== route)) throw Error('Runner evidence mismatch');
     for (const k of ['scenario', 'expected', 'observed', 'evidence']) text(result[k]);
@@ -294,13 +330,12 @@ async function sandbox(source: string, output: string | undefined, file: string,
 }
 async function main() {
   try {
-    const underRepairLock = process.argv.length === 4 && process.argv[3] === '--under-repair-lock';
-    if ((process.argv.length !== 3 && !underRepairLock) || process.argv[2] !== 'nightcrew-v1') throw Error('Invalid protocol');
+    if (process.argv.length !== 3 || process.argv[2] !== 'nightcrew-v1') throw Error('Invalid protocol');
     const chunks: Buffer[] = [];
     let bytes = 0;
     for await (const chunk of process.stdin) { if ((bytes += chunk.length) > LIMIT) throw Error('Request limit'); chunks.push(chunk); }
     const input = new TextDecoder('utf8', { fatal: true }).decode(Buffer.concat(chunks));
-    process.stdout.write(JSON.stringify(await execute(JSON.parse(input), underRepairLock)));
+    process.stdout.write(JSON.stringify(await execute(JSON.parse(input))));
   } catch { process.stderr.write('Broker rejected request or could not prove confinement\n'); process.exitCode = 1; }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) void main();

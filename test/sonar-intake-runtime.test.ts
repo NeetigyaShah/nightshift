@@ -5,22 +5,24 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createWorkQueue, createWorkQueueSqliteEventStore } from '@future-agi/omega-core';
 import { main } from '../src/cli.ts';
-import type { SonarIntakePorts } from '../src/sonar-intake-runtime.ts';
+import { runSonarIntake, sonarIntakeReport, type SonarIntakePorts } from '../src/sonar-intake-runtime.ts';
+import { pilotPublicationStage } from '../src/pilot-outcome.ts';
 import { pilotCaseId, Store } from '../src/store.ts';
 
 const sha = 'a'.repeat(40), rule = 'ts:S1192', branch = 'work/baseline', project = 'demo';
 const path = 'src/demo.ts', component = `${project}:${path}`;
-const row = (key: string) => ({ key, rule, project, component, line: 2, status: 'OPEN', issueStatus: 'OPEN',
+const row = (key: string, comp = component) => ({ key, rule, project, component: comp, line: 2, status: 'OPEN', issueStatus: 'OPEN',
   type: 'CODE_SMELL', impacts: [{ softwareQuality: 'MAINTAINABILITY', severity: 'LOW' }],
   updateDate: '2026-01-01T00:00:00+0000', message: 'PRIVATE_ISSUE_TEXT' });
 
-async function fixture(t: TestContext, total = 1) {
+async function fixture(t: TestContext, total = 1, sourcePath = path) {
+  const comp = `${project}:${sourcePath}`;
   const root = await mkdtemp(join(tmpdir(), 'nightcrew-sonar-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const stateDir = join(root, 'state'), checkout = join(root, 'checkout'), file = join(root, 'config.json');
   await mkdir(checkout);
   const config = { stateDir, repos: [{ slug: 'demo/repo', path: checkout, sonarProject: project, enabled: [] }],
-    sonarUrl: 'https://sonar.example/sonar', publish: false, sonarIntake: { branch, baselineSha: sha, rule, path } };
+    sonarUrl: 'https://sonar.example/sonar', publish: false, sonarIntake: { branch, baselineSha: sha, rule, path: sourcePath } };
   const write = (input: unknown = config) => writeFile(file, JSON.stringify(input));
   await write();
   const requests: string[] = [];
@@ -32,8 +34,9 @@ async function fixture(t: TestContext, total = 1) {
       assert.ok(['project_analyses', 'issues', 'sources'].includes(call.route ?? ''));
     }
   });
-  const settings = { analysis: 'analysis-1', sha, branch, key: 'a', current: row('a'), type: 'CODE_SMELL', http: 0, malformed: false,
-    missingRevision: false, source: 'first\nPRIVATE_SOURCE\nlast\n', hook: undefined as undefined | (() => Promise<void>) };
+  const settings = { analysis: 'analysis-1', sha, branch, key: 'a', current: row('a', comp), type: 'CODE_SMELL', http: 0, malformed: false,
+    missingRevision: false, source: 'first\nPRIVATE_SOURCE\nlast\n', hook: undefined as undefined | (() => Promise<void>),
+    shape: undefined as undefined | ((r: ReturnType<typeof row>, key: string) => ReturnType<typeof row>) };
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input)), q = url.searchParams, route = url.pathname.split('/').at(-2);
     httpCalls.push({ method: init?.method, origin: url.origin, route });
@@ -52,7 +55,7 @@ async function fixture(t: TestContext, total = 1) {
     }
     if (route === 'sources') {
       requests.push('source');
-      assert.equal(q.get('key'), component);
+      assert.equal(q.get('key'), comp);
       return new Response(settings.source);
     }
     assert.equal(route, 'issues');
@@ -68,8 +71,10 @@ async function fixture(t: TestContext, total = 1) {
     if (settings.malformed) return Response.json({ issues: [] });
     const count = exact ? 1 : total;
     const issues = exact ? [settings.current] : Array.from({ length: Math.min(pageSize, count - (pageIndex - 1) * pageSize) }, (_, i) =>
-      ({ ...row(pageIndex === 1 && i === 0 ? settings.key : `z-${pageIndex}-${i}`), type: settings.type }));
-    return Response.json({ paging: { pageIndex, pageSize, total: count }, issues, components: [{ key: component, path }] });
+      { const key = pageIndex === 1 && i === 0 ? settings.key : `z-${pageIndex}-${i}`;
+        const made = { ...row(key, comp), type: settings.type };
+        return settings.shape ? settings.shape(made, key) : made; });
+    return Response.json({ paging: { pageIndex, pageSize, total: count }, issues, components: [{ key: comp, path: sourcePath }] });
   };
   const ports: SonarIntakePorts = { fetch: fetcher, fixtureState: true, env: { SONAR_TOKEN: 'fixture-token' } };
   const withStore = <T>(fn: (store: Store) => T): T => {
@@ -98,7 +103,7 @@ test('CLI checkpoints one page per tick, reconfirms on restart and never dispatc
   const { time: _first, ...first } = await f.report();
   assert.equal(first.coverage.confirmed, true);
   assert.equal(first.coverage.findingsSaved, 101);
-  assert.equal(first.reason, 'issue-3-worker-to-publisher-handoff-missing');
+  assert.equal(first.reason, 'separate-repair-and-publication-approval-required');
   assert.equal(first.authority, 'none');
   assert.equal(first.selected.key, 'a');
   assert.equal(first.caseLink, null);
@@ -237,7 +242,7 @@ test('run and report attach a reviewed finding to the existing pilot case and re
   assert.deepEqual(report.caseLink, p.link);
   assert.equal(report.caseLinkRefusal, null);
   assert.equal(report.authority, 'none');
-  assert.deepEqual(report.blockers, ['issue-3-worker-to-publisher-handoff-missing']);
+  assert.deepEqual(report.blockers, ['separate-repair-and-publication-approval-required']);
   const saved = links(f); // A separate, reopened SQLite connection.
   assert.equal(saved.length, 1);
   const link = saved[0]!;
@@ -256,7 +261,8 @@ test('run and report attach a reviewed finding to the existing pilot case and re
   await f.run(); // main opens a new Store for each run and report.
   const { time: _replayTime, ...replayed } = await f.report();
   assert.deepEqual(replayed, report);
-  assert.deepEqual(links(f), saved);
+  receipt.expected.finding.order++;
+  assert.deepEqual(links(f).map(row => JSON.parse(String(row.receipt))), [receipt]);
   assert.deepEqual(caseRows(f), originalCases);
   assert.deepEqual(queueEvents(f), originalJob);
   await assertNoEffects(f);
@@ -335,7 +341,7 @@ test('run and report refuse missing ownership, uncertain evidence, and drift in 
       const report = await f.report();
       assert.equal(report.caseLink, null);
       assert.equal(report.caseLinkRefusal, refusal);
-      assert.equal(report.reason, scenario === 'new-source' ? 'selected-finding-changed' : 'issue-3-worker-to-publisher-handoff-missing');
+      assert.equal(report.reason, scenario === 'new-source' ? 'selected-finding-changed' : 'separate-repair-and-publication-approval-required');
       assert.equal(report.authority, 'none');
       assert.equal(reviewed, scenario !== 'no-local-case');
       assert.deepEqual(links(f), []);
@@ -344,6 +350,127 @@ test('run and report refuse missing ownership, uncertain evidence, and drift in 
       await assertNoEffects(f);
     });
   }
+});
+
+test('bracketed and spaced file paths are accepted, while traversal and separators are refused', async t => {
+  const odd = 'src/app/[id]/page (1).ts';
+  const f = await fixture(t, 1, odd);
+  await f.run();
+  await f.run();
+  const report = await f.report();
+  assert.equal(report.selected.key, 'a');
+  assert.equal(report.reason, 'separate-repair-and-publication-approval-required');
+  assert.ok(f.requests.includes('source'));
+  for (const bad of ['../x.ts', 'src//x.ts', 'src/ x.ts', 'src\\x.ts', 'src/.git/x', 'src/a:b.ts', '/abs.ts']) {
+    await f.write({ ...f.config, sonarIntake: { ...f.config.sonarIntake, path: bad } });
+    await assert.rejects(f.run, /Invalid/);
+  }
+  // The repository and branch grammar is unchanged.
+  for (const extra of [{ branch: 'work/[x]' }, { branch: 'work/a b' }]) {
+    await f.write({ ...f.config, sonarIntake: { ...f.config.sonarIntake, ...extra } });
+    await assert.rejects(f.run, /Invalid/);
+  }
+  await f.write({ ...f.config, repos: [{ ...f.config.repos[0]!, slug: 'demo/re po' }] });
+  await assert.rejects(f.run, /Invalid/);
+});
+
+test('bounded exclusion reasons by ref are reported and survive restart', async t => {
+  const f = await fixture(t, 3);
+  f.settings.shape = (made, key) => key === 'z-1-1' ? { ...made, status: 'ACCEPTED', issueStatus: 'ACCEPTED' } : made;
+  await f.run();
+  await f.run();
+  const { time: _first, ...first } = await f.report();
+  assert.equal(first.selected.key, 'a');
+  assert.equal(first.exclusions.total, 1);
+  assert.equal(first.exclusions.truncated, false);
+  assert.deepEqual(first.exclusions.byReason, { 'not-open': 1 });
+  assert.equal(first.exclusions.items.length, 1);
+  assert.equal(first.exclusions.items[0].reason, 'not-open');
+  assert.match(first.exclusions.items[0].ref, /^sha256:[a-f0-9]{64}$/);
+  await f.run(); // Restart replays the checkpoint and reproduces the same report.
+  const { time: _second, ...second } = await f.report();
+  assert.deepEqual(second.exclusions, first.exclusions);
+  assert.doesNotMatch(JSON.stringify(second), /z-1-1/);
+});
+
+test('injected evidence is ignored outside fixtures, so no link is attached', async t => {
+  const f = await fixture(t);
+  pilot(f);
+  f.ports.fixtureState = false;
+  const config = { ...f.config, repos: [{ ...f.config.repos[0]!, enabled: [] }] };
+  await runSonarIntake(config, true, f.ports);
+  await runSonarIntake(config, true, f.ports);
+  const report = sonarIntakeReport(config);
+  assert.equal(report.caseLink, null);
+  assert.equal(report.caseLinkRefusal, 'evidence-unavailable');
+  assert.deepEqual(links(f), []);
+});
+
+test('repeat ticks on an unchanged snapshot stay linked and only raise the stored observation order', async t => {
+  const f = await fixture(t);
+  const p = pilot(f);
+  await f.run();
+  await f.run();
+  const order = () => JSON.parse(String(links(f)[0]!.receipt)).expected.finding.order as number;
+  const first = order();
+  for (let i = 0; i < 3; i++) {
+    await f.run();
+    const report = await f.report();
+    assert.deepEqual(report.caseLink, p.link);
+    assert.equal(report.caseLinkRefusal, null);
+  }
+  assert.equal(links(f).length, 1);
+  assert.ok(order() > first);
+});
+
+test('a changed issue version never revives an earlier link, and report drops a link without its durable pin', async t => {
+  const f = await fixture(t);
+  const p = pilot(f);
+  await f.run();
+  await f.run();
+  assert.deepEqual((await f.report()).caseLink, p.link);
+  const saved = links(f);
+  f.ports.caseEvidence = { ...p.evidence,
+    readCase: async () => ({ ...p.target, issue: { ...p.target.issue, version: 'b'.repeat(64) } }) };
+  await f.run();
+  const changed = await f.report();
+  assert.equal(changed.caseLink, null);
+  assert.equal(changed.caseLinkRefusal, 'snapshot-changed');
+  assert.equal(changed.pilotInspection, undefined);
+  assert.deepEqual(links(f), saved);
+  f.ports.caseEvidence = p.evidence;
+  await f.run();
+  assert.deepEqual((await f.report()).caseLink, p.link);
+  f.withStore(s => s.db.prepare('DELETE FROM sonar_case_link').run());
+  const orphan = await f.report();
+  assert.equal(orphan.caseLink, null);
+  assert.equal(orphan.caseLinkRefusal, 'canonical-case-unverified');
+  assert.deepEqual(orphan.blockers, ['independent-same-cause-and-canonical-authority-unavailable', 'separate-repair-and-publication-approval-required']);
+});
+
+test('a case with a publication receipt takes no new link but keeps an identical prior one', async t => {
+  const fresh = await fixture(t);
+  const p = pilot(fresh);
+  await fresh.run();
+  fresh.withStore(s => s.save(p.target.canonicalCase, pilotPublicationStage, { status: 'started' }));
+  await fresh.run();
+  const refused = await fresh.report();
+  assert.equal(refused.caseLink, null);
+  assert.equal(refused.caseLinkRefusal, 'case-published');
+  assert.deepEqual(links(fresh), []);
+
+  const f = await fixture(t);
+  const q = pilot(f);
+  await f.run();
+  await f.run();
+  const saved = links(f);
+  assert.equal(saved.length, 1);
+  f.withStore(s => s.save(q.target.canonicalCase, pilotPublicationStage, { status: 'started' }));
+  await f.run();
+  const kept = await f.report();
+  assert.deepEqual(kept.caseLink, q.link);
+  assert.equal(kept.caseLinkRefusal, null);
+  assert.deepEqual(links(f), saved);
 });
 
 test('SQLite keeps both sides of the association unique across intake scopes', async t => {
