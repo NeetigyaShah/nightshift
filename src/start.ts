@@ -95,6 +95,23 @@ export async function connectSonar(prompt: Prompt, fork: { repo: string; login: 
   }
 }
 
+export async function chooseTirionLogin(prompt: Prompt): Promise<string[]> {
+  prompt.say('link (default): Copy the link Tirion shows into a browser on this computer, even if you are running in WSL.');
+  prompt.say('open: Let Tirion open your default browser for you.');
+  prompt.say('device (ChatGPT only): Follow Tirion’s instructions to enter a code on another device.');
+  prompt.say('Keep sign-in links and codes private. Do not share them.');
+  const args = ['auth', 'login', '--setup'];
+  for (;;) {
+    switch ((await prompt.ask('How do you want to sign in? link, open, or device', 'link')).trim().toLowerCase()) {
+      case '':
+      case 'link': return [...args, '--no-browser'];
+      case 'open': return args;
+      case 'device': return [...args, '--device', '--no-browser'];
+      default: prompt.say('Please choose link, open, or device.');
+    }
+  }
+}
+
 async function terminal(): Promise<Prompt & { close(): void; pause<T>(work: () => Promise<T>): Promise<T> }> {
   let muted = false;
   const output = new Writable({ write(chunk, _encoding, done) { if (!muted) process.stdout.write(chunk); done(); } });
@@ -172,9 +189,10 @@ async function start(argv: string[]) {
     let reply = await probe();
     while (!reply.completed) {
       prompt.say('Tirion needs you to sign in. Choose your provider and follow its page.');
-      await prompt.pause(() => interactive(binary, ['auth', 'login', '--setup', '--no-browser']));
+      const loginArgs = await chooseTirionLogin(prompt);
+      await prompt.pause(() => interactive(binary, loginArgs)).catch(() => { throw new Error('Could not run Tirion sign-in'); });
       reply = await probe();
-      if (!reply.completed && (await prompt.ask(`Tirion still did not answer (${reply.problem ?? 'no reason given'}). Sign in again? y or n`, 'y')).toLowerCase() !== 'y') throw new Error('Tirion is not signed in. "tirion doctor --probe" shows why');
+      if (!reply.completed && (await prompt.ask('Tirion still did not answer. Sign in again? y or n', 'y')).toLowerCase() !== 'y') throw new Error('Tirion is not signed in. "tirion doctor --probe" shows why');
     }
     prompt.say('Tirion is signed in and answering.');
 

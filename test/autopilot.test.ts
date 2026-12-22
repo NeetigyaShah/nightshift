@@ -7,7 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { autopilotGitHub, type AutopilotGitHub, type Issue, type SonarGate } from '../src/autopilot-github.ts';
 import { cleanEnv, detectCommands, sandboxArgs, tirionArgs, type TestRunner, type TirionTask } from '../src/autopilot-host.ts';
 import { runAutopilot, testFolders, type Options } from '../src/autopilot.ts';
-import { chooseFork, connectSonar, describeFork, parseFork, type Prompt } from '../src/start.ts';
+import { chooseFork, chooseTirionLogin, connectSonar, describeFork, parseFork, type Prompt } from '../src/start.ts';
 
 const broken = 'export const add = (a, b) => a - b;\n', fixed = 'export const add = (a, b) => a + b;\n';
 const run = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
@@ -179,6 +179,19 @@ const script = (answers: string[]): Prompt & { said: string[] } => {
   const said: string[] = [];
   return { said, say: line => { said.push(line); }, ask: async (question, fallback) => { said.push(question); return answers.shift() || fallback || ''; }, hidden: async question => { said.push(question); return answers.shift() ?? ''; } };
 };
+test('Tirion defaults to a copyable link and only opens a browser by request', async () => {
+  const login = ['auth', 'login', '--setup'];
+  assert.deepEqual(await chooseTirionLogin(script([''])), [...login, '--no-browser']);
+  assert.deepEqual(await chooseTirionLogin(script(['link'])), [...login, '--no-browser']);
+  assert.deepEqual(await chooseTirionLogin(script(['Open'])), login);
+});
+
+test('a mistyped choice cannot add provider flags or prevent ChatGPT device sign-in', async () => {
+  const prompt = script(['--local', 'device']);
+  assert.deepEqual(await chooseTirionLogin(prompt), ['auth', 'login', '--setup', '--device', '--no-browser']);
+  assert.ok(prompt.said.every(line => !line.includes('--local')));
+});
+
 test('accepts any fork the user owns and refuses anything else', async () => {
   assert.equal(parseFork('https://github.com/Me/My.Fork.git'), 'Me/My.Fork');
   for (const bad of ['fork', '../../etc', 'me/..', 'me/x/y', 'me/$(id)']) assert.throws(() => parseFork(bad));

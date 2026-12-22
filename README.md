@@ -21,7 +21,7 @@ bash start.sh OWNER/REPO
 Leave out `OWNER/REPO` to choose from a list of your forks. The first run installs the tools and asks for:
 
 1. **GitHub:** a fine-grained token for only that fork, typed at a hidden prompt. Permissions: Contents, Issues and Pull requests read/write. Your token must not include Workflows or Administration.
-2. **Tirion:** sign in with a subscription or an API key. NightCrew uses this sign-in for all model work.
+2. **Tirion:** if your saved sign-in works, setup skips this step. Otherwise press **Enter** (`link`) to copy the subscription sign-in link into any browser on this computer, including a Windows browser when running in WSL. Type `open` to let Tirion try your default browser instead, or `device` for a ChatGPT code you can use on another device. Choose your provider and model in Tirion. Keep the terminal open and the link or code private. If the browser fails, retry with `link`. API-key providers use Tirion's own key prompt.
 3. **SonarQube Cloud:** a token, typed at a hidden prompt, and the project for the fork. Create the project at [sonarcloud.io/projects/create](https://sonarcloud.io/projects/create) with automatic analysis on. Vortex is used when the account has it.
 4. **Issues:** how many recent issues to copy from the original project into your fork.
 
