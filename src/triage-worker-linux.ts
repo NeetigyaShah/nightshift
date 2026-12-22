@@ -62,7 +62,7 @@ export async function createLinuxRunner(settings: { imageId: string; scratch: st
   if (!(await stat('/sys/fs/cgroup/cgroup.controllers')).isFile()) throw new Error('Cgroup v2 required');
   const env = { HOME, XDG_RUNTIME_DIR, PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' };
   const run = (args: string[], timeout: number, signal?: AbortSignal, stdin?: string) => cli(env, ['--remote=false', ...args], timeout, signal, stdin);
-  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupVersion}} {{.Host.Security.SeccompEnabled}}'], 5000);
+  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SeccompEnabled}}'], 5000);
   if (info.code !== 0 || info.stdout.trim() !== 'true v2 true' || (await run(['image', 'exists', imageId], 3000)).code !== 0) {
     throw new Error('Rootless local Podman with cgroup v2, seccomp and pinned image required');
   }

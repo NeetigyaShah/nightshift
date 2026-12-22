@@ -36,7 +36,7 @@ jobs:
           cat /sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers || true
           image=$(sed -n 's/^TRIAGE_IMAGE_ID=//p' ~/.config/nightcrew/worker.env)
           clean() { env -i HOME="$HOME" XDG_RUNTIME_DIR=/run/user/$UID PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/podman --remote=false "$@"; echo "exit $?"; }
-          clean info --format '{{.Host.Security.Rootless}} {{.Host.CgroupVersion}} {{.Host.Security.SeccompEnabled}}'
+          clean info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SeccompEnabled}}'
           clean image exists "$image"
           clean ps --all --quiet --no-trunc
           podman images --no-trunc --all; ls -la ~/.config/containers
