@@ -57,6 +57,9 @@ test('a checkout sibling reached through a link is rejected by CLI and Store', t
   const alias = join(root, 'alias');
   if (!tryLink(() => symlinkSync(sibling, alias, 'junction'))) return t.skip('Directory links unavailable');
   assert.throws(() => operatorStateDirectory('alias/nested'), unsafe);
+  const localParent = join(root, '.local-triage');
+  symlinkSync(sibling, localParent, 'junction');
+  assert.throws(() => operatorStateDirectory('pilot', true), unsafe);
   assert.throws(() => new Store(join(alias, 'nested')), unsafe);
   assert.deepEqual(readdirSync(sibling), []);
   process.env.NIGHTCREW_STATE_ROOT = alias;
