@@ -125,7 +125,12 @@ export function signedInTirion(binary: string, options: { gitDirectory?: string;
       }
       for (const name of ['.git-credentials', '.netrc', '.npmrc']) if (await exists(join(home, name))) hidden.push('--ro-bind', '/dev/null', join(home, name));
       file = 'bwrap';
-      all = ['--dev-bind', '/', '/', ...hidden, ...(options.gitDirectory ? ['--ro-bind', options.gitDirectory, options.gitDirectory] : []),
+      // A fresh root, because Tirion refuses a home folder below directories that seem to belong to another account.
+      const runtime = process.env.XDG_RUNTIME_DIR;
+      all = ['--ro-bind', '/usr', '/usr', '--ro-bind', '/etc', '/etc',
+        ...['/bin', '/sbin', '/lib', '/lib64', '/run/systemd/resolve', '/mnt/wsl'].flatMap(path => ['--ro-bind-try', path, path]),
+        '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', ...(runtime ? ['--bind-try', runtime, runtime] : []), '--bind', home, home,
+        ...hidden, ...(options.gitDirectory ? ['--ro-bind', options.gitDirectory, options.gitDirectory] : []),
         '--die-with-parent', '--chdir', task.cwd, '--', binary, ...args];
     }
     const result = await runProgram(file, all, { cwd: task.cwd, stdin: task.prompt, signal: task.signal,

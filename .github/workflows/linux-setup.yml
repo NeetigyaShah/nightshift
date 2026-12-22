@@ -68,7 +68,7 @@ jobs:
           };
           await timed('install', () => runProgram(commands.install[0], commands.install.slice(1), { cwd: root, merge: true, timeoutMs: 600_000, env: cleanEnv({ CI: 'true' }) }));
           const tests = sandboxedTests(root + '/.git');
-          await timed('one folder', () => tests(root, [...commands.test, 'tests/format/js/arrows'], 600_000));
+          await timed('one folder', () => tests(root, [...commands.test, 'tests/format/js/arrow-function'], 600_000));
           await timed('full suite', () => tests(root, commands.suite, 1_800_000));
           T
           node /tmp/check.ts
