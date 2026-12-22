@@ -27,7 +27,7 @@ export type ConfinedTirionSupervisor = {
   } | undefined>;
 };
 
-const citations = { type: 'array', maxItems: 3, items: {
+const citations = { type: 'array', items: {
   type: 'object', additionalProperties: false, required: ['excerptId', 'quote'],
   properties: { excerptId: { type: 'string' }, quote: { type: 'string' } },
 } };
@@ -36,8 +36,8 @@ const claim = (value: object) => ({ type: 'object', additionalProperties: false,
 const schema = JSON.stringify({ type: 'object', additionalProperties: false, required: ['classification', 'labels', 'answers'],
   properties: {
     classification: claim({ type: 'string', enum: classifications }),
-    labels: { type: 'array', maxItems: 12, items: claim({ type: 'string' }) },
-    answers: { type: 'array', maxItems: 1, items: claim({ type: 'string' }) },
+    labels: { type: 'array', items: claim({ type: 'string' }) },
+    answers: { type: 'array', items: claim({ type: 'string' }) },
   },
 });
 export function fixedAskArgs() {

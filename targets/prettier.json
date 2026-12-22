@@ -1,0 +1,30 @@
+{
+  "source": "prettier/prettier",
+  "target": "NeetigyaShah/prettier",
+  "commit": "089c328c7bd06ee492ee79ffbe312a3cdecce3bb",
+  "evidence": [
+    { "path": "docs/rationale.md", "startLine": 8, "endLine": 22 },
+    { "path": "docs/rationale.md", "startLine": 23, "endLine": 48 },
+    { "path": "docs/rationale.md", "startLine": 91, "endLine": 112 },
+    { "path": "docs/rationale.md", "startLine": 142, "endLine": 156 },
+    { "path": "docs/rationale.md", "startLine": 221, "endLine": 247 },
+    { "path": "docs/rationale.md", "startLine": 262, "endLine": 280 },
+    { "path": "docs/rationale.md", "startLine": 298, "endLine": 315 },
+    { "path": "docs/rationale.md", "startLine": 341, "endLine": 359 },
+    { "path": "docs/options.md", "startLine": 141, "endLine": 156 },
+    { "path": "docs/options.md", "startLine": 474, "endLine": 491 },
+    { "path": "docs/options.md", "startLine": 545, "endLine": 569 },
+    { "path": "docs/ignore.md", "startLine": 10, "endLine": 40 }
+  ],
+  "policy": {
+    "version": "prettier-v1",
+    "labels": {
+      "type": ["bug", "enhancement", "documentation", "question"],
+      "area": ["area: comments", "area: jsx", "area: decorators", "area: template literals", "area: options", "area: ignore"],
+      "priority": [],
+      "platform": []
+    },
+    "holdLabels": ["nightcrew: hold"],
+    "allowReply": false
+  }
+}

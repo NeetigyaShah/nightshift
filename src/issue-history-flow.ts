@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { AgentWorkflowRunner, OmegaRuntime, ToolRegistry, defineWorkflow, inputStep, outputStep, tool, toolStep } from '@future-agi/omega-core';
-import { hashTriage, id, record, sha, utc, type TriageConfig } from './issue-triage-config.ts';
+import { hashTriage, id, isActor, record, sha, triageCredential, utc, type TriageConfig } from './issue-triage-config.ts';
 import { createIssueGitHub, type IssueGitHub } from './issue-triage-github.ts';
 import { decodeIssue } from './issue-triage-intake.ts';
 import { historyBinding, type CaseHistory, type TriageJournal } from './issue-triage-journal.ts';
@@ -27,8 +27,8 @@ export function createHistoryFlow(ctx: Options) {
   const { journal, config, remote, slug, now, assertPolicy } = ctx;
   const history = config.history, mode = history?.review;
   if (!history || !mode || (mode === 'publish' && (!config.effects.labels || !config.effects.reply || !config.policy.allowReply))) return;
-  const pem = ctx.env.NIGHTCREW_HISTORY_APP_KEY;
-  if (!pem?.trim() || pem.trim() === ctx.env.NIGHTCREW_TRIAGE_APP_KEY?.trim()) return;
+  const credential = triageCredential(config.app, ctx.env, true);
+  if (!credential) return;
   const binding = historyBinding(history);
   let historyRemote: IssueGitHub | undefined;
   let position = 0;
@@ -86,7 +86,7 @@ export function createHistoryFlow(ctx: Options) {
       step('history-review', 'started', row.number);
       await checkLive();
       historyRemote ??= createIssueGitHub(slug, { ...config, app: { ...config.app, ...history.app },
-        effects: { labels: false, reply: false } }, pem, ctx.fetcher);
+        effects: { labels: false, reply: false } }, credential, ctx.fetcher);
       const reader = historyRemote;
       const mergeCommit = async (number: number) => {
         assertOwned();
@@ -121,9 +121,9 @@ export function createHistoryFlow(ctx: Options) {
           // An edit can revoke positive authority, but cannot clear a veto.
           const decision = veto?.startsWith(identity) ? 'do-not-link' :
             tracker === identity + revision ? 'tracker' : undefined;
-          const user = record(comment.user);
-          if (!decision && user?.type === 'Bot' && id(user.id) === config.app.botId &&
-              user.login === config.app.botLogin) return [];
+          // A token owner's own comments are human evidence unless NightCrew marked them.
+          if (!decision && isActor(config.app, comment.user) &&
+              (config.app.auth !== 'token' || /<!-- nightcrew[:-]/.test(comment.body))) return [];
           return [{ id: commentId, revision, body: comment.body, ...(decision && { decision }) }];
         });
       };

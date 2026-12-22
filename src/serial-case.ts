@@ -4,7 +4,7 @@ import { step } from './workflow-log.ts';
 import type { RelatedPull } from './fleet-scheduler.ts';
 import { defaultServices, run, type Services } from './crew.ts';
 import { issueSignal } from './discovery.ts';
-import { hashTriage, record, triageScope, validateTriageConfig } from './issue-triage-config.ts';
+import { hashTriage, record, triageCredential, triageScope, validateTriageConfig } from './issue-triage-config.ts';
 import { createIssueGitHub } from './issue-triage-github.ts';
 import { decodeIssue, type IssueView } from './issue-triage-intake.ts';
 import { historyBinding, TriageJournal } from './issue-triage-journal.ts';
@@ -98,7 +98,7 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
   const journal = new TriageJournal(plans.pilot.stateDir, triageScope(plans.triage, settings), !!fixture);
   const { store } = journal;
   try {
-    const read = fixture?.issue ?? (async () => createIssueGitHub(repo.slug, settings, process.env.NIGHTCREW_TRIAGE_APP_KEY).issue(target.issue));
+    const read = fixture?.issue ?? (async () => createIssueGitHub(repo.slug, settings, triageCredential(settings.app, process.env)).issue(target.issue));
     const seen: { issue?: IssueView } = {};
     const current = async () => {
       await assertConfig();

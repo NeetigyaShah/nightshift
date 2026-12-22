@@ -8,7 +8,7 @@ import { publish, type PublisherCapabilities } from '../src/publisher.ts';
 import type { Assessment, Config, Repair, RepoConfig, Signal, Verification } from '../src/types.ts';
 import { base, digest, finding, fixture, head, path, sha } from './sonar-evidence-fixture.ts';
 
-async function publisherFixture(t: TestContext) {
+async function publisherFixture(t: TestContext, personal = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'nightcrew-sonar-publisher-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const sonar = fixture();
@@ -37,7 +37,7 @@ async function publisherFixture(t: TestContext) {
   const caseId = 'case-count';
   const caseDigest = createHash('sha256').update(JSON.stringify([repo.slug, caseId])).digest('hex');
   const journal = join(config.stateDir, 'publisher', `${caseDigest}.json`);
-  const bot = { id: 42, login: 'fixture[bot]', type: 'Bot' };
+  const bot = personal ? { id: 42, login: 'Fork-Owner', type: 'User' } : { id: 42, login: 'fixture[bot]', type: 'Bot' };
   const branch = `nightcrew/${bot.id}/${caseDigest.slice(0, 32)}`;
   sonar.scope.candidate.branch = sonar.after.branch = sonar.evidence.task.branch = sonar.evidence.gate.branch = branch;
   const { taskId, id: analysisId } = sonar.after;
@@ -46,11 +46,12 @@ async function publisherFixture(t: TestContext) {
   const refs = new Map([['main', base]]);
   const prs: unknown[] = [];
   const counts = { commands: 0, scans: 0, sonarReads: 0, remediation: 0, pushes: 0, prLists: 0, posts: 0 };
-  const remote = { revision: head, gate: 'OK', losePRResponse: false, superseded: false };
+  const remote = { revision: head, gate: 'OK', losePRResponse: false, superseded: false, otherOwner: false };
   const token = 'fixture-sonar-token';
   const prefix = `repos/${repo.slug}`;
   const ports: PublisherCapabilities = {
-    env: { GH_TOKEN: 'fixture-gh-token', SONAR_TOKEN: token, NIGHTCREW_GITHUB_BOT_LOGIN: bot.login },
+    env: { SONAR_TOKEN: token, ...(personal ? { GH_TOKEN: `github_pat_${'x'.repeat(40)}`, NIGHTCREW_GITHUB_USER_LOGIN: 'Fork-Owner' } :
+      { GH_TOKEN: 'fixture-gh-token', NIGHTCREW_GITHUB_BOT_LOGIN: bot.login }) },
     syncDirectory: async () => {}, // The journal itself still uses real local files, fsync and rename.
     command: async (file, args) => {
       counts.commands++;
@@ -85,8 +86,9 @@ async function publisherFixture(t: TestContext) {
       assert.equal(file, 'gh');
       const [, , , , method, endpoint, ...fields] = args;
       if (method === 'GET') {
-        if (endpoint === 'installation/repositories?per_page=100&page=1') return JSON.stringify({ repositories: [{ full_name: repo.slug }] });
-        if (endpoint === `users/${encodeURIComponent(bot.login)}`) return JSON.stringify(bot);
+        if (personal && endpoint === 'user') return JSON.stringify(remote.otherOwner ? { ...bot, login: 'Someone' } : bot);
+        if (!personal && endpoint === 'installation/repositories?per_page=100&page=1') return JSON.stringify({ repositories: [{ full_name: repo.slug }] });
+        if (!personal && endpoint === `users/${encodeURIComponent(bot.login)}`) return JSON.stringify(bot);
         if (endpoint === prefix) return JSON.stringify({ full_name: repo.slug, default_branch: 'main', permissions: { push: true } });
         const matching = `${prefix}/git/matching-refs/heads/`;
         if (endpoint.startsWith(matching)) {
@@ -288,5 +290,19 @@ test('generic repairs still publish with the existing gate and no remediation re
   assert.equal(result.url, f.prUrl);
   assert.equal(result.analysisUrl, undefined);
   assert.equal(f.counts.scans, 1);
+  assert.equal(f.counts.posts, 1);
+});
+
+test('a personal token publishes one PR as its owner and refuses another account before pushing', async t => {
+  const f = await publisherFixture(t, true);
+  f.remote.otherOwner = true;
+  const refused = await f.run();
+  assert.equal(refused.status, 'blocked');
+  assert.match(refused.reason, /identity mismatch/i);
+  assert.equal(f.counts.pushes, 0);
+  f.remote.otherOwner = false;
+  const result = await f.run();
+  assert.equal(result.status, 'published', result.reason);
+  await f.run();
   assert.equal(f.counts.posts, 1);
 });

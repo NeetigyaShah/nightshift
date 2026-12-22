@@ -1,5 +1,5 @@
 import type { Finding } from './issue-history-review.ts';
-import { groups, hashTriage, id, record, utc, type TriageConfig } from './issue-triage-config.ts';
+import { groups, hashTriage, id, isActor, record, utc, type TriageConfig } from './issue-triage-config.ts';
 import type { IssueGitHub } from './issue-triage-github.ts';
 import { TriageFault } from './issue-triage-http.ts';
 import { checkLabelPolicy, decodeIssue, type IssueView } from './issue-triage-intake.ts';
@@ -55,10 +55,7 @@ export async function publishHistory(finding: Finding, ctx: Context): Promise<Ef
   const results: EffectView[] = [];
   const effect = (key: string) => journal.effect(repositoryId, row.number, key);
   const hasLabel = (view: IssueView) => view.labels.some(name => same(name, label));
-  const isBot = (raw: unknown) => {
-    const user = record(raw);
-    return id(user?.id) === app.botId && user?.login === app.botLogin && user.type === 'Bot';
-  };
+  const isBot = (raw: unknown) => isActor(app, raw);
   async function liveIssue(number: number) {
     const raw = record(await remote.issue(number));
     const api = `https://api.github.com/repos/${slug.toLowerCase()}`;

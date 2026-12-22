@@ -1,5 +1,5 @@
 import { requestJson } from './issue-triage-http.ts';
-import { publicationBranch, publicationMarker, publicationScope } from './publisher.ts';
+import { publicationBranch, publicationMarker, publicationScope, publishingActor } from './publisher.ts';
 import { pilotCaseId } from './store.ts';
 
 /**
@@ -14,7 +14,6 @@ const maxBytes = 1024 * 1024;
 const sha40 = /^[0-9a-f]{40}$/;
 const slugPattern = /^(?!\.{1,2}\/)(?!.*\/\.{1,2}$)[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const branchPattern = /^[\w.-]+(?:\/[\w.-]+)*$/;
-const botPattern = /^[A-Za-z0-9-]+\[bot\]$/;
 function fail(reason: string): never { throw new Error(`fleet-github: ${reason}`); }
 const obj = (v: unknown, what: string): Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : fail(`malformed ${what}`);
@@ -47,16 +46,16 @@ export function fleetGitHub(env: NodeJS.ProcessEnv = process.env, fetcher: typeo
 
   // Same derivation as publisher.ts: scope is [configured slug, case id]; the branch embeds the bot id.
   async function identity(repo: string, branch: string, issue: number, head: string) {
-    const botLogin = env.NIGHTCREW_GITHUB_BOT_LOGIN;
-    if (!botLogin || !botPattern.test(botLogin)) fail('trusted bot login unavailable');
+    const actor = publishingActor(env) ?? fail('publishing identity unavailable');
+    const botLogin = actor.login;
     if (!Number.isSafeInteger(issue) || issue < 1) fail('invalid issue number');
     if (!sha40.test(head) || !okBranch(branch)) fail('invalid head or branch');
-    const bot = await get(`/users/${encodeURIComponent(botLogin!)}`);
-    if (bot.login !== botLogin || bot.type !== 'Bot' || !Number.isSafeInteger(bot.id)) fail('bot identity mismatch');
+    const bot = await get(`/users/${encodeURIComponent(botLogin)}`);
+    if (bot.login !== botLogin || bot.type !== actor.type || !Number.isSafeInteger(bot.id)) fail('publishing identity mismatch');
     const { defaultBranch, repo: slug } = await repository(repo);
     if (branch !== defaultBranch) fail('base branch is not the default branch');
     const scope = publicationScope(repo, pilotCaseId(repo, issue));
-    return { botLogin: botLogin!, bot, defaultBranch, slug,
+    return { botLogin, bot, defaultBranch, slug,
       expectedBranch: publicationBranch(scope, bot.id as number), marker: publicationMarker(scope) };
   }
 

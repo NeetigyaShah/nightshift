@@ -2,6 +2,21 @@
 
 NightCrew is an open-source project for the [WeMakeDevs Night Shift hackathon](https://www.wemakedevs.org/hackathons/nightshift). It turns routine maintenance signals into evidence-backed triage and reviewable fixes for repositories the operator owns or is explicitly authorized to use.
 
+## Quick start on a new machine
+
+Needs Ubuntu 24.04 or newer, or WSL2 Ubuntu with systemd. You also need a fine-grained GitHub token for **your fork only** and an HTTPS Chat Completions model with its key. Clone inside the Linux home folder, not under `/mnt`, then run one command:
+
+```bash
+bash scripts/setup-linux.sh --model-url https://HOST/v1/chat/completions --model MODEL_ID
+```
+
+It asks for the token and the model key without displaying them, installs the tools, builds the isolated worker, checks the token and fork, creates missing labels in the fork, and asks the model one real test question. Labels and replies stay off. It ends by printing the commands that copy issues into the fork, start triage and show the report. It can be run again safely. Repairs and pull requests need the separate [repair worker and Vortex verifier](#provision-the-bundled-linux-repair-worker), which this script does not install.
+
+- Token permissions, limited to that one fork: Contents, Issues and Pull requests read/write; Commit statuses, Actions and Dependabot alerts read. Do not grant Workflows or Administration. NightCrew acts under your name, so protect `main` with a branch rule.
+- `targets/prettier.json` selects the fork, its source, the pinned evidence and the label policy. Copy it and pass `--profile` for another fork.
+- `scripts/import-issues.ts` previews by default. With `--apply` it copies issues into your fork, records their origin and disables mentions and links that would notify people upstream. It never writes to the source.
+- Private files stay in `~/.config/nightcrew`. Carry the token to another machine separately; never commit it.
+
 ## Issue triage and labeling (#1)
 
 The standalone `triage` mode reads only issues for one explicitly authorized repository. It runs separate Detective and Investigator stages and reports corroborated decisions, abstentions, and publication receipts. Write access is off by default. This mode cannot repair code, close issues, or create branches or PRs. See the [triage operator contract](docs/triage.md#operator-setup-and-first-run) for the config example, App and worker requirements, and first-run commands. The local integration fixtures do not qualify a live release.
@@ -18,7 +33,7 @@ The worker count also respects available CPUs and free memory. Published PRs con
 
 ### Timestamped work log
 
-Provision `NIGHTCREW_TRIAGE_APP_KEY`, `NIGHTCREW_HISTORY_APP_KEY`, `NIGHTCREW_TRIAGE_WORKER_TOKEN`, `NIGHTCREW_GITHUB_BOT_LOGIN`, `GH_TOKEN` and `SONAR_TOKEN` privately, never in Git. The fleet is deliberately fork-only; other modes support separately authorized personal repositories. Use a clean release checkout and a trusted clock. Each `fleet-shift` process prints its own `shift.start` UUID, release and target. Its private journal under `fleet-control` records UTC, monotonic elapsed milliseconds, issue and base, triage, history admission or hold, Sonar linkage, repair, inspection, publication, review, retries and PR disposition. A repeated observation of an existing receipt is not another fix. Later cases that overlap an earlier one (same cause, files or resources) receive its settled PR reference, not private chats. If a log record cannot be written the work continues, and that run can no longer be exported.
+Provision `NIGHTCREW_TRIAGE_APP_KEY`, `NIGHTCREW_HISTORY_APP_KEY`, `NIGHTCREW_TRIAGE_WORKER_TOKEN`, `NIGHTCREW_GITHUB_BOT_LOGIN`, `GH_TOKEN` and `SONAR_TOKEN` privately, never in Git. With a [personal token](docs/triage.md#personal-token-instead-of-an-app), set `NIGHTCREW_GITHUB_USER_LOGIN` instead of the bot login and omit both App keys. App installation tokens in `GH_TOKEN` expire after one hour, so a six-hour App run needs a token that outlives it. The fleet is deliberately fork-only; other modes support separately authorized personal repositories. Use a clean release checkout and a trusted clock. Each `fleet-shift` process prints its own `shift.start` UUID, release and target. Its private journal under `fleet-control` records UTC, monotonic elapsed milliseconds, issue and base, triage, history admission or hold, Sonar linkage, repair, inspection, publication, review, retries and PR disposition. A repeated observation of an existing receipt is not another fix. Later cases that overlap an earlier one (same cause, files or resources) receive its settled PR reference, not private chats. If a log record cannot be written the work continues, and that run can no longer be exported.
 
 After a real run, use `node src/cli.ts fleet-export --run RUN_UUID` with the UUID from `shift.start`. This writes a **review copy**, `runs/submission/nightcrew-RUN_UUID.jsonl`, once. It excludes prompts, log messages, checkout paths, credentials and arbitrary issue text. It refuses broken sequences, missing end markers, clock discrepancies, idle-only records, less than six hours or times outside the event. It cannot prove absence of human intervention. Follow the [qualification checklist](docs/qualification.md): independently compare stages and PRs to reality, review every field, and commit only the reviewed copy. Never concatenate sessions. A restart drill is separate; an interrupted trial starts from zero. No live shift or demo is implied by these instructions.
 

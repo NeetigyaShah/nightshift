@@ -11,7 +11,7 @@ const scope = JSON.stringify([repo, pilotCaseId(repo, issue)]);
 const headRef = `nightcrew/${botId}/${digest(scope).slice(0, 32)}`;
 const marker = `<!-- nightcrew:${digest(scope)} -->`;
 type Obj = Record<string, any>;
-interface Fix { s: Obj; gh: FleetGitHub; inspect(): Promise<string> }
+interface Fix { s: Obj; gh: FleetGitHub; owner: string; inspect(): Promise<string>; inspectAsOwner(): Promise<string> }
 
 function fixture() {
   const s = {
@@ -46,6 +46,7 @@ function fixture() {
     switch (url.pathname) {
       case `/repos/${repo}`: return json(s.repo);
       case `/repos/${repo}/branches/main`: return json(s.branch);
+      case '/users/Fork-Owner':
       case `/users/${encodeURIComponent(bot)}`: return json(s.user);
       case `/repos/${repo}/pulls/${pr}`: return json(s.pullReads.shift() ?? s.pull);
       case `/repos/${repo}/pulls`:
@@ -60,7 +61,9 @@ function fixture() {
   };
   const env = { GH_TOKEN: 'fixture-token', NIGHTCREW_GITHUB_BOT_LOGIN: bot };
   const gh = fleetGitHub(env, fetcher);
-  return { s, gh, inspect: () => gh.inspect(repo, 'main', issue, pr, head) } satisfies Fix;
+  const owner = 'Fork-Owner';
+  const asOwner = fleetGitHub({ GH_TOKEN: `github_pat_${'x'.repeat(40)}`, NIGHTCREW_GITHUB_USER_LOGIN: owner }, fetcher);
+  return { s, gh, owner, inspectAsOwner: () => asOwner.inspect(repo, 'main', issue, pr, head), inspect: () => gh.inspect(repo, 'main', issue, pr, head) } satisfies Fix;
 }
 
 test('base returns the current default-branch sha for a pushable fork using only authenticated GETs', async () => {
@@ -266,4 +269,15 @@ test('a head or merge-state change during the check read is never reported merge
   f = fixture();
   f.s.pullReads = [structuredClone(f.s.pull), { ...structuredClone(f.s.pull), state: 'closed' }];
   assert.equal(await f.inspect(), 'pending');
+});
+
+test('a personal token follows only its owner\'s pull request and refuses a bot account', async () => {
+  const f = fixture();
+  f.s.user = { login: f.owner, type: 'User', id: botId };
+  f.s.pull.user = { login: f.owner, id: botId };
+  assert.equal(await f.inspectAsOwner(), 'mergeable');
+  f.s.pull.user = { login: 'someone', id: 1 };
+  await assert.rejects(f.inspectAsOwner(), /not authored/);
+  f.s.user.type = 'Bot';
+  await assert.rejects(f.inspectAsOwner(), /identity mismatch/);
 });

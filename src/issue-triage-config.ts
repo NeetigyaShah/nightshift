@@ -6,13 +6,17 @@ import { withoutCredentials } from './triage-model.ts';
 export type TriageHistoryConfig = {
   repositoryId: string;
   repositorySlug: string;
-  app: { id: string; installationId: string };
+  app?: { id: string; installationId: string };
   review?: 'report' | 'publish';
 };
 
+/** `token` identifies one personal-token owner: their numeric user ID and login. Otherwise a GitHub App and its bot. */
+export type TriageIdentity = { auth?: undefined; id: string; installationId: string; botId: string; botLogin: string } |
+  { auth: 'token'; botId: string; botLogin: string };
+
 export type TriageConfig = {
   repositoryId: string;
-  app: { id: string; installationId: string; botId: string; botLogin: string };
+  app: TriageIdentity;
   startAt: string;
   commit: string;
   evidence: { path: string; startLine: number; endLine: number }[];
@@ -22,6 +26,19 @@ export type TriageConfig = {
   history?: TriageHistoryConfig;
 };
 
+/** The exact account that writes NightCrew's effects. */
+export const isActor = (app: TriageIdentity, raw: unknown) => {
+  const user = record(raw);
+  return id(user?.id) === app.botId && user?.login === app.botLogin && user.type === (app.auth === 'token' ? 'User' : 'Bot');
+};
+/** App mode keeps separate keys per capability; token mode has one repository-scoped personal token. */
+export function triageCredential(app: TriageIdentity, env: NodeJS.ProcessEnv, history = false): string | undefined {
+  if (app.auth === 'token') return env.GH_TOKEN?.trim() || undefined;
+  const key = env.NIGHTCREW_TRIAGE_APP_KEY;
+  if (!history) return key;
+  const separate = env.NIGHTCREW_HISTORY_APP_KEY;
+  return separate?.trim() && separate.trim() !== key?.trim() ? separate : undefined;
+}
 export const groups = ['type', 'area', 'priority', 'platform'] as const;
 export const sha = /^[a-f0-9]{40}$/;
 export const hashTriage = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -55,10 +72,12 @@ export function validateTriageConfig(config: Config): TriageConfig {
       !only(value, ['repositoryId', 'app', 'startAt', 'commit', 'evidence', 'policy', 'worker', 'effects', 'history'])) return bad();
   const app = record(value.app), policy = record(value.policy), worker = record(value.worker);
   const effects = value.effects === undefined ? { labels: false, reply: false } : record(value.effects);
+  const token = app?.auth === 'token';
   const repositoryId = id(value.repositoryId), startAt = utc(value.startAt);
   if (!repositoryId || !startAt || Date.parse(startAt) > Date.now() || typeof value.commit !== 'string' || !sha.test(value.commit) ||
-      !app || !only(app, ['id', 'installationId', 'botId', 'botLogin']) || !id(app.id) || !id(app.installationId) || !id(app.botId) ||
-      typeof app.botLogin !== 'string' || !/^[a-z\d][a-z\d-]{0,79}\[bot\]$/.test(app.botLogin) ||
+      !app || !only(app, token ? ['auth', 'botId', 'botLogin'] : ['id', 'installationId', 'botId', 'botLogin']) ||
+      (!token && (!id(app.id) || !id(app.installationId))) || !id(app.botId) || typeof app.botLogin !== 'string' ||
+      !(token ? /^[a-z\d](?:[a-z\d-]{0,38})$/i : /^[a-z\d][a-z\d-]{0,79}\[bot\]$/).test(app.botLogin) ||
       !effects || !only(effects, ['labels', 'reply']) || typeof effects.labels !== 'boolean' || typeof effects.reply !== 'boolean' ||
       !policy || !only(policy, ['version', 'labels', 'holdLabels', 'allowReply']) || !opaque(policy.version) ||
       typeof policy.allowReply !== 'boolean' || (effects.reply && !policy.allowReply) ||
@@ -95,15 +114,16 @@ export function validateTriageConfig(config: Config): TriageConfig {
   if (value.history !== undefined) {
     const input = record(value.history), historyApp = record(input?.app);
     if (!input || !only(input, ['repositoryId', 'repositorySlug', 'app', 'review']) || id(input.repositoryId) !== repositoryId ||
-        input.repositorySlug !== repo.slug || !historyApp || !only(historyApp, ['id', 'installationId'])) return bad();
-    const appId = id(historyApp.id), installationId = id(historyApp.installationId);
-    if (!appId || !installationId || appId === id(app.id) || installationId === id(app.installationId)) return bad();
+        input.repositorySlug !== repo.slug || (token ? input.app !== undefined : !historyApp || !only(historyApp, ['id', 'installationId']))) return bad();
+    const appId = id(historyApp?.id), installationId = id(historyApp?.installationId);
+    if (!token && (!appId || !installationId || appId === id(app.id) || installationId === id(app.installationId))) return bad();
     const review = input.review;
     if (review !== undefined && review !== 'report' && review !== 'publish') return bad();
     if (review === 'publish' && (!effects.labels || !effects.reply || !policy.allowReply)) return bad();
-    history = { repositoryId, repositorySlug: repo.slug, app: { id: appId, installationId }, ...(review ? { review } : {}) };
+    history = { repositoryId, repositorySlug: repo.slug, ...(appId && installationId ? { app: { id: appId, installationId } } : {}), ...(review ? { review } : {}) };
   }
-  return { repositoryId, app: { id: id(app.id)!, installationId: id(app.installationId)!, botId: id(app.botId)!, botLogin: app.botLogin },
+  const actor = { botId: id(app.botId)!, botLogin: app.botLogin };
+  return { repositoryId, app: token ? { auth: 'token', ...actor } : { id: id(app.id)!, installationId: id(app.installationId)!, ...actor },
     startAt, commit: value.commit, evidence, policy: { version: policy.version, labels, holdLabels: [...policy.holdLabels], allowReply: policy.allowReply },
     worker: { origin: url.origin, route: worker.route }, effects: { labels: effects.labels, reply: effects.reply }, ...(history ? { history } : {}) };
 }

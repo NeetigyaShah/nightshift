@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { hashTriage, type TriageConfig, type TriageHistoryConfig } from './issue-triage-config.ts';
+import { hashTriage, triageCredential, type TriageConfig, type TriageHistoryConfig } from './issue-triage-config.ts';
 import { historyBinding, type Case, type CaseHistory, type HistoryState, type TriageJournal } from './issue-triage-journal.ts';
 import { createHistoryIndex, HistoryIndexError, type HistoryIndexProgress } from './issue-history-index.ts';
 import { createHistorySource, HistorySourceError } from './issue-history-source.ts';
@@ -115,8 +115,8 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
       if (previous && previous.binding !== binding) return; // Do not rebind an existing mirror to another App silently.
       state = previous?.state ?? state;
       if (state.due === held) return;
-      const pem = env.NIGHTCREW_HISTORY_APP_KEY;
-      if (!pem || pem.trim() === env.NIGHTCREW_TRIAGE_APP_KEY?.trim()) {
+      const credential = triageCredential(triage.app, env, true);
+      if (!credential) {
         step('history-index', 'blocked');
         if (state.reason !== 'history-app-unavailable') save({ status: 'not-ready', reason: 'history-app-unavailable', due: 0 });
         return;
@@ -128,7 +128,7 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
         try {
           source = createHistorySource({ db, slug: config.repositorySlug,
             settings: { ...triage, app: { ...triage.app, ...config.app }, effects: { labels: false, reply: false } },
-            pem, fetcher: fetchWithinSlice, now });
+            credential, fetcher: fetchWithinSlice, now });
         } catch (error) {
           if (!(error instanceof HistorySourceError) || error.code !== 'invalid-source') throw error;
           step('history-index', 'blocked');

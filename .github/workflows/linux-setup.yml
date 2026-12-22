@@ -1,0 +1,36 @@
+name: Linux setup
+on:
+  pull_request:
+    paths: [scripts/**, src/triage-worker*.ts, src/issue-triage-tirion.ts, src/issue-triage-supervisor.ts, .github/workflows/linux-setup.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  worker:
+    # Runs the real setup, rootless container and Tirion against a fake local model. Uses no secrets.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start fake model
+        run: |
+          home=$HOME/.config/nightcrew; mkdir -p -m 700 "$home"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 60 -subj /CN=localhost \
+            -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout "$home/tls.key" -out "$home/tls.crt"
+          mkdir -p ~/.config/systemd/user/nightcrew-worker.service.d
+          printf '[Service]\nEnvironment=NODE_EXTRA_CA_CERTS=%s\n' "$home/tls.crt" > ~/.config/systemd/user/nightcrew-worker.service.d/fake-model.conf
+          echo fixture-model-key > /tmp/model-key
+          nohup node test/fixtures/fake-model.mjs "$home/tls.key" "$home/tls.crt" > /tmp/fake-model.log 2>&1 &
+      - name: Run setup
+        run: bash scripts/setup-linux.sh --worker-only --model-url https://localhost:9443/v1/chat/completions --model fixture/model --model-key-file /tmp/model-key
+      - name: Run setup again
+        run: bash scripts/setup-linux.sh --worker-only --model-url https://localhost:9443/v1/chat/completions --model fixture/model --model-key-file /tmp/model-key
+      - name: Diagnostics
+        if: failure()
+        run: |
+          cat /tmp/fake-model.log || true
+          journalctl --user -u nightcrew-worker --no-pager -n 50 || true
+          podman info || true
+          cat /sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers || true

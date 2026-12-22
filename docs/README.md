@@ -16,11 +16,13 @@ The Sonar intake report shows the linked pilot’s publication status and PR num
 
 **Issue #5 readiness, not qualification.** [Fleet mode](../README.md#bounded-fleet) runs pinned cases concurrently and retains each slot through human PR disposition. Use one operator state root per installation. Review each NightCrew PR revision with `node scripts/review-pr.ts NUMBER EXPECTED_HEAD_SHA` (needs a read-only `GH_TOKEN`); the read-only check distinguishes GitHub conflict status from approvals, unresolved discussion, check results and a missing Sonar gate. It cannot replace an independent review or the Sonar evidence.
 
-The operator has deferred live execution. `prettier/prettier` (MIT, 1,144 open issues at selection) is a candidate source only. Do not run against upstream. No target or workload permission follows from an issue count. A protected Linux deployment, scoped credentials, independent restart drill, timed mixed run and redacted evidence are still required. The scheduler is an OMP-assisted change, not proof of Tirion usage or a qualifying shift.
+The operator designated `NeetigyaShah/prettier`, their fork of `prettier/prettier` (MIT), as the target. Issues are copied into the fork; never run against upstream. [One setup command](../README.md#quick-start-on-a-new-machine) prepares triage with a personal token. Verified live and read-only from Windows: token identity, repository, labels and pinned evidence. Setup created the missing labels in the fork. Not yet done: any real model run, live issue effects or repairs. Repairs still need the Vortex proof verifier, a Sonar project for the fork and approved policies.
+
+Running real Tirion 0.5.0 exposed four faults that fixtures had hidden: unsupported JSON Schema keywords, a refused `/v1/models` lookup, a refused `n` field, and an undocumented `wire_api`. Run `test/tirion-contract.test.ts` with `NIGHTCREW_TIRION` set to an absolute Tirion path before changing any of these. A protected Linux deployment, scoped credentials, independent restart drill, timed mixed run and redacted evidence are still required. The scheduler is an OMP-assisted change, not proof of Tirion usage or a qualifying shift.
 
 New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
-NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.
+NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers.
 
 ## Five-minute handoff
 

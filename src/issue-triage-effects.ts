@@ -1,4 +1,4 @@
-import { hashTriage, id, record, type TriageConfig } from './issue-triage-config.ts';
+import { hashTriage, id, isActor, record, type TriageConfig } from './issue-triage-config.ts';
 import type { IssueGitHub } from './issue-triage-github.ts';
 import { TriageFault } from './issue-triage-http.ts';
 import { checkLabelPolicy, decodeIssue, type IssueView } from './issue-triage-intake.ts';
@@ -47,7 +47,7 @@ export async function applyIssueTriage(decision: TriageDecision, ctx: EffectsCon
     for (const raw of await remote.comments(row.number)) {
       const comment = record(raw), author = record(comment?.user), receipt = id(comment?.id);
       if (!comment || !author || !id(author.id) || typeof comment.body !== 'string' || !receipt) throw new TriageFault('unverifiable-comment-page');
-      if (comment.body.endsWith(`\n\n${marker}`) && id(author.id) === app.botId && author.login === app.botLogin && author.type === 'Bot') {
+      if (comment.body.endsWith(`\n\n${marker}`) && isActor(app, author)) {
         receipts.push({ body: comment.body, id: receipt });
       }
     }

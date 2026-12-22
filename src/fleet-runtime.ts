@@ -3,6 +3,7 @@ import type { Config } from './types.ts';
 import { Store } from './store.ts';
 import { operatorStateDirectory } from './state-path.ts';
 import { fleetGitHub } from './fleet-github.ts';
+import { publishingActor } from './publisher.ts';
 import { loadFleet } from './fleet-config.ts';
 import { fleetReport, scheduleFleet, type FleetPorts, type Tick } from './fleet-scheduler.ts';
 import { runSerialCase } from './serial-case.ts';
@@ -71,9 +72,10 @@ export async function fleetCommand(report: boolean, load: (file: string) => Prom
   const store = new Store(operatorStateDirectory('fleet-control'));
   try {
     if (report) return fleetReport(store);
-    const required = ['NIGHTCREW_TRIAGE_APP_KEY', 'NIGHTCREW_HISTORY_APP_KEY', 'NIGHTCREW_TRIAGE_WORKER_TOKEN',
-      'NIGHTCREW_GITHUB_BOT_LOGIN', 'GH_TOKEN', 'SONAR_TOKEN'];
-    if (required.some(key => !process.env[key]?.trim())) throw new Error('Fleet capabilities not provisioned');
+    const actor = publishingActor(process.env);
+    const required = ['NIGHTCREW_TRIAGE_WORKER_TOKEN', 'GH_TOKEN', 'SONAR_TOKEN',
+      ...(actor?.type === 'User' ? [] : ['NIGHTCREW_TRIAGE_APP_KEY', 'NIGHTCREW_HISTORY_APP_KEY'])];
+    if (!actor || required.some(key => !process.env[key]?.trim())) throw new Error('Fleet capabilities not provisioned');
     const manifest = await loadFleet(load);
     const github = fleetGitHub();
     await github.base(manifest.config.repo, manifest.config.branch);

@@ -13,6 +13,14 @@ const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 export const publicationScope = (slug: string, subject: unknown) => JSON.stringify([slug, subject]);
 export const publicationMarker = (scope: string) => `<!-- nightcrew:${digest(scope)} -->`;
 export const publicationBranch = (scope: string, botId: number) => `nightcrew/${botId}/${digest(scope).slice(0, 32)}`;
+/** An App bot, or the owner of a fine-grained personal token. Exactly one may be configured. */
+export function publishingActor(env: NodeJS.ProcessEnv): { login: string; type: 'Bot' | 'User' } | undefined {
+  const bot = env.NIGHTCREW_GITHUB_BOT_LOGIN?.trim(), user = env.NIGHTCREW_GITHUB_USER_LOGIN?.trim();
+  if (!bot && !user) return;
+  if (bot && user || bot && !/^[A-Za-z0-9-]+\[bot\]$/.test(bot) || user && !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(user) ||
+      user && !/^github_pat_[A-Za-z0-9_]{20,500}$/.test(env.GH_TOKEN ?? '')) throw new Error('Configure one publishing identity: an App bot, or a user login with a fine-grained token');
+  return bot ? { login: bot, type: 'Bot' } : { login: user!, type: 'User' };
+}
 const safeText = (s: string) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/@/g, '@\u200b').replace(/https?:\/\/\S+|\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]').slice(0, 1500);
 const activePublications = new Set<string>();
 const evidenceRef = /^sha256:[a-f0-9]{64}$/;
@@ -161,8 +169,9 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       await syncDirectory(dir);
     };
     const ghEnv: NodeJS.ProcessEnv = { PATH: env.PATH, SystemRoot: env.SystemRoot, HOME: env.HOME, USERPROFILE: env.USERPROFILE, GH_TOKEN: env.GH_TOKEN, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' };
+    const actor = publishingActor(env);
     const api = async (path: string, method = 'GET', fields: Record<string, string | number | boolean> = {}): Promise<any> => {
-      requireThat(path === 'user' || path.startsWith('installation/repositories?') || path === 'installation/repositories' || path === `users/${encodeURIComponent(env.NIGHTCREW_GITHUB_BOT_LOGIN ?? '')}` || path.startsWith(`repos/${repo.slug}/` ) || path === `repos/${repo.slug}`, 'GitHub endpoint outside repository');
+      requireThat(path === 'user' || path.startsWith('installation/repositories?') || path === 'installation/repositories' || path === `users/${encodeURIComponent(actor?.login ?? '')}` || path.startsWith(`repos/${repo.slug}/` ) || path === `repos/${repo.slug}`, 'GitHub endpoint outside repository');
       const args = ['api', '--hostname', 'github.com', '--method', method, path];
       for (const [k, v] of Object.entries(fields)) args.push(typeof v === 'string' ? '-f' : '-F', `${k}=${v}`);
       if (method !== 'GET') {
@@ -172,9 +181,8 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       const text = await command('gh', args, root, ghEnv);
       return text ? JSON.parse(text) : null;
     };
-    const expectedBot = env.NIGHTCREW_GITHUB_BOT_LOGIN;
-    if (expectedBot) {
-      requireThat(/^[A-Za-z0-9-]+\[bot\]$/.test(expectedBot), 'Invalid trusted bot login');
+    const app = actor?.type === 'Bot';
+    if (app) {
       let member = false;
       for (let page = 1; page <= 100; page++) {
         const listing = await api(`installation/repositories?per_page=100&page=${page}`);
@@ -184,9 +192,12 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       }
       requireThat(member, 'Installation does not include repository');
     }
-    const principal = await api(expectedBot ? `users/${encodeURIComponent(expectedBot)}` : 'user');
-    requireThat(!expectedBot || principal.login === expectedBot, 'Bot identity mismatch');
-    requireThat(Number.isSafeInteger(principal.id) && typeof principal.login === 'string' && principal.type === 'Bot', 'Authenticated GitHub bot principal unavailable');
+    // A personal token must prove whose it is; an App token cannot read /user.
+    const principal = await api(app ? `users/${encodeURIComponent(actor.login)}` : 'user');
+    requireThat(!actor || principal.login === actor.login, 'Publishing identity mismatch');
+    requireThat(Number.isSafeInteger(principal.id) && typeof principal.login === 'string' && principal.type === (actor?.type ?? 'Bot'), 'Authenticated GitHub publishing principal unavailable');
+    // NightCrew never reopens issues, so a reopen by a personal-token owner is always a human decision.
+    const humanReopen = (e: { event?: string; actor?: { id?: number; type?: string } }) => e.event === 'reopened' && (principal.type !== 'Bot' || e.actor?.id !== principal.id || e.actor?.type !== 'Bot');
     const info = await api(`repos/${repo.slug}`);
     requireThat(info.full_name?.toLowerCase() === repo.slug.toLowerCase() && info.permissions?.push === true && !info.archived, 'Repository write capability unavailable');
     const prefix = `repos/${repo.slug}`;
@@ -240,10 +251,10 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       if (labels.some(l => l.name === 'duplicate')) await effect('publisher-label', `label:${issue}`, async () => (await api(`${prefix}/issues/${issue}`)).labels.some((l: any) => l.name === 'duplicate') ? true : undefined, () => api(`${prefix}/issues/${issue}/labels`, 'POST', { 'labels[]': 'duplicate' }));
       if (repo.closeDuplicates) {
         const events = await pages(`${prefix}/issues/${issue}/events`);
-        const reopenedByHuman = events.some(e => e.event === 'reopened' && (e.actor?.id !== principal.id || e.actor?.type !== 'Bot'));
+        const reopenedByHuman = events.some(humanReopen);
         if (!reopenedByHuman) await effect('publisher-close', `close:${issue}`, async () => (await api(`${prefix}/issues/${issue}`)).state === 'closed' ? true : undefined, async () => {
           const latest = await pages(`${prefix}/issues/${issue}/events`);
-          requireThat(!latest.some(e => e.event === 'reopened' && (e.actor?.id !== principal.id || e.actor?.type !== 'Bot')), 'Human reopen prevents closure');
+          requireThat(!latest.some(humanReopen), 'Human reopen prevents closure');
           return api(`${prefix}/issues/${issue}`, 'PATCH', { state: 'closed', state_reason: 'not_planned' });
         });
       }

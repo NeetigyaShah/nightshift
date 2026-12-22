@@ -32,7 +32,8 @@ export function decodeIssue(raw: unknown, slug: string, config: TriageConfig): I
   const title = value.title, body = value.body ?? '';
   return { number: value.number, url: value.html_url, updatedAt, title, body, state: value.state, locked: value.locked,
     revision: hashTriage([config.repositoryId, value.number, value.id, title, body, value.state, value.locked]),
-    labels: labels as string[], bot: id(author.id) === config.app.botId || author.type === 'Bot' };
+    // A token owner also files real issues, so only their App bot counterpart is excluded by identity.
+    labels: labels as string[], bot: (config.app.auth !== 'token' && id(author.id) === config.app.botId) || author.type === 'Bot' };
 }
 
 export function freezeIssue(issue: IssueView, slug: string, config: TriageConfig, excerpts: Excerpt[]): IssueTriagePacket | null {

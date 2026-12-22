@@ -11,7 +11,7 @@ const match = (s: string) => ({ type: 'string', enum: [s] });
 export function returnSchema(handoff: string, base: string) {
   return { type: 'object', additionalProperties: false, required: ['protocol', 'scenario', 'handoff', 'base', 'candidate'],
     properties: { protocol: match(returnProtocol), scenario: match(countCase), handoff: match(handoff), base: match(base),
-      candidate: { type: 'string', pattern: '^[a-f0-9]{40}$' } } };
+      candidate: { type: 'string' } } };
 }
 function invalid(): never { throw new Error('Invalid, incomplete or out-of-scope Tirion result'); }
 /** Ingest data, not an instruction. No path lookup, command, live session or external identity check. */

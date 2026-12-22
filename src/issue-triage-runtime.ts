@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AgentWorkflowRunner, OmegaRuntime, ToolRegistry, createWorkQueue, createWorkQueueSqliteEventStore, defineWorkflow,
   inputStep, outputStep, tool, toolStep, type AgentWorkflowStreamEvent, type WorkQueue } from '@future-agi/omega-core';
 import type { Config } from './types.ts';
-import { hashTriage, triageScope, validateTriageConfig } from './issue-triage-config.ts';
+import { hashTriage, triageCredential, triageScope, validateTriageConfig } from './issue-triage-config.ts';
 import { createIssueGitHub } from './issue-triage-github.ts';
 import { createIssueSupervisor } from './issue-triage-supervisor.ts';
 import { TriageFault } from './issue-triage-http.ts';
@@ -60,7 +60,7 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
     const admission = await (async () => {
       try {
         step('triage-preflight', 'started', target);
-        const remote = createIssueGitHub(slug, triage, env.NIGHTCREW_TRIAGE_APP_KEY, ports.fetch);
+        const remote = createIssueGitHub(slug, triage, triageCredential(triage.app, env), ports.fetch);
         const service = createIssueSupervisor(triage.worker, env.NIGHTCREW_TRIAGE_WORKER_TOKEN, ports.fetch);
         await remote.preflight();
         await checkLabelPolicy(remote, triage);

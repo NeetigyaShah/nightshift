@@ -111,7 +111,7 @@ export function buildEdits(output: unknown, scope: string[]): Edit[] {
 
 const verdictSchema = { type: 'object', additionalProperties: false, properties: {
   disposition: { enum: ['repair', 'duplicate', 'already-fixed', 'report-only'] }, reason: { type: 'string' }, rootCause: { type: 'string' },
-  evidence: { type: 'array', items: { type: 'string' }, minItems: 1 }, canonicalIssue: { type: 'integer', minimum: 1 },
+  evidence: { type: 'array', items: { type: 'string' } }, canonicalIssue: { type: 'integer' },
   fixRef: { type: 'string' }, approved: { type: 'boolean' }, axes: { type: 'array', items: { type: 'string' } },
 }, required: ['disposition', 'reason', 'rootCause', 'evidence'] };
 const editSchema = { type: 'object', additionalProperties: false, required: ['edits'], properties: { edits: { type: 'array', items: {

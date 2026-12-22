@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { discover, history } from './discovery.ts';
 import { assess, preflightPilot, repair, verify } from './repair.ts';
 import { admittedBaseline, observation, pilotDisposition, pilotEvidenceRef, pilotEvidenceText, pilotScenario, pilotVerificationEvidence, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
-import { publish } from './publisher.ts';
+import { publish, publishingActor } from './publisher.ts';
 import { Store, pilotCaseId } from './store.ts';
 import { step, type StepName } from './workflow-log.ts';
 import { isDeepStrictEqual } from 'node:util';
@@ -66,9 +66,10 @@ async function vortexStatus(file: string, target: string, env: NodeJS.ProcessEnv
 export async function readiness(config: Config): Promise<void> {
   if (!config.publish) return;
   if (!config.tirion || !isAbsolute(config.tirion) || !config.scan || !isAbsolute(config.scan.file) || !config.sonarUrl || !config.repos.length || config.repos.some(repo => !repo.sonarProject || !isAbsolute(repo.path))) throw new Error('Publishing requires absolute trusted worker/scanner and a bound Sonar project for every repository');
-  for (const key of ['GH_TOKEN', 'NIGHTCREW_GITHUB_BOT_LOGIN', 'SONAR_TOKEN']) {
-    if (!process.env[key]?.trim() || /[\r\n]/.test(process.env[key]!)) throw new Error('Publishing credentials and bot login must be pre-provisioned');
+  for (const key of ['GH_TOKEN', 'SONAR_TOKEN']) {
+    if (!process.env[key]?.trim() || /[\r\n]/.test(process.env[key]!)) throw new Error('Publishing credentials and login must be pre-provisioned');
   }
+  if (!publishingActor(process.env)) throw new Error('Publishing credentials and login must be pre-provisioned');
   const sonar = new URL(config.sonarUrl);
   if (sonar.protocol !== 'https:' || sonar.username || sonar.password || sonar.search || sonar.hash) throw new Error('Trusted HTTPS Sonar URL required');
   const worker = await realpath(config.tirion);
