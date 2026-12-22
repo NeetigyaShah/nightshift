@@ -72,4 +72,8 @@ async function main() {
   server.listen(port, env('TRIAGE_BIND_HOST'));
 }
 
-main().catch(() => { process.stderr.write('Triage worker startup refused\n'); process.exitCode = 1; });
+main().catch(error => {
+  // Configuration errors carry fixed text or a local path, never a credential.
+  process.stderr.write(`Triage worker startup refused: ${error instanceof Error ? error.message : 'unknown'}\n`);
+  process.exitCode = 1;
+});
