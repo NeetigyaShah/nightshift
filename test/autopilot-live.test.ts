@@ -73,7 +73,7 @@ await import('./run.mjs');\n`);
     hours: 1, once: true, pollMs: 50, pushUrl: remote, token: 'github_pat_fixture', vortex: false, github, log: line => { lines.push(line); },
     tests: sandboxedTests(gitDirectory),
     tirion: signedInTirion(binary!, { gitDirectory, privateDirectory: hidden }) });
-  assert.equal(item?.status, 'ready', `${lines.join('\n')}\n${JSON.stringify(item)}\n${JSON.stringify(requests.at(-1)?.messages.slice(-2)).slice(-3000)}`);
+  assert.equal(item?.status, 'ready', `${lines.join('\n')}\n${JSON.stringify(item)}\n${JSON.stringify(requests.at(-1)?.messages.slice(-2) ?? 'no request').slice(-3000)}`);
   assert.deepEqual(pulls, ['nightcrew/issue-1']);
   assert.equal(git(remote, 'show', 'nightcrew/issue-1:src/add.mjs'), 'export const add = (a, b) => a + b;');
   assert.equal(JSON.stringify(requests).includes('fixture-private-value'), false);

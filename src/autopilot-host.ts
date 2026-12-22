@@ -3,7 +3,7 @@ import { access, cp, lstat, readFile, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-export type RunResult = { code: number; output: string; timedOut: boolean };
+export type RunResult = { code: number; output: string; timedOut: boolean; errors?: string };
 type RunOptions = { cwd?: string; env?: NodeJS.ProcessEnv; stdin?: string; timeoutMs?: number; signal?: AbortSignal };
 const keep = 8 * 1024 * 1024;
 
@@ -12,7 +12,7 @@ export function runProgram(file: string, args: readonly string[], options: RunOp
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { cwd: options.cwd, env: options.env ?? cleanEnv(), stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32' });
-    let output = '', timedOut = false;
+    let output = '', errors = '', timedOut = false;
     const stop = () => {
       try { if (child.pid && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { /* Already gone. */ }
     };
@@ -20,13 +20,13 @@ export function runProgram(file: string, args: readonly string[], options: RunOp
     options.signal?.addEventListener('abort', stop, { once: true });
     const take = (data: Buffer) => { output = (output + data.toString('utf8')).slice(-keep); };
     child.stdout.on('data', take);
-    child.stderr.on('data', data => { if (options.merge) take(data); });
+    child.stderr.on('data', data => { if (options.merge) take(data); else errors = (errors + data.toString('utf8')).slice(-2000); });
     child.stdin.on('error', () => { /* The program may finish without reading. */ });
     child.on('error', error => { clearTimeout(timer); reject(error); });
     child.on('close', code => {
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', stop);
-      resolve({ code: code ?? 1, output, timedOut });
+      resolve({ code: code ?? 1, output, timedOut, errors });
     });
     if (options.signal?.aborted) stop();
     child.stdin.end(options.stdin ?? '');
@@ -136,7 +136,8 @@ export function signedInTirion(binary: string, options: { gitDirectory?: string;
       return { completed: result.code === 0 && receipt.outcome?.status === 'completed',
         ...(typeof receipt.error === 'string' ? { problem: receipt.error.replace(/\s+/g, ' ').slice(0, 300) } : {}),
         ...(output && typeof output === 'object' && !Array.isArray(output) ? { output: output as Record<string, unknown> } : {}) };
-    } catch { return { completed: false, problem: result.timedOut ? 'Tirion ran out of time' : 'Tirion stopped without a result' }; }
+    } catch { return { completed: false, problem: result.timedOut ? 'Tirion ran out of time' 
+      : `Tirion stopped without a result. ${(result.errors ?? '').replace(/\s+/g, ' ').slice(-300)}` }; }
   };
 }
 

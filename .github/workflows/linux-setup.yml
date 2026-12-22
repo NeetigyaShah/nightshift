@@ -54,6 +54,7 @@ jobs:
           export PATH=$HOME/.local/share/nightcrew/node-v22.24.0-linux-x64/bin:$HOME/.local/bin:$PATH
           NIGHTCREW_TIRION=$(readlink -f "$(command -v tirion)") node --test test/autopilot.test.ts test/autopilot-live.test.ts
       - name: Check that the example fork installs and tests in the sandbox
+        if: always()
         run: |
           export PATH=$HOME/.local/share/nightcrew/node-v22.24.0-linux-x64/bin:$HOME/.local/bin:$PATH
           git clone --quiet --depth 1 https://github.com/NeetigyaShah/prettier "$HOME/fork"
