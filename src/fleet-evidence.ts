@@ -4,6 +4,7 @@ import { outcomes, stepNames, withSteps } from './workflow-log.ts';
 import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { trustedGit } from './issue-triage-intake.ts';
 import type { Store } from './store.ts';
 import { pilotCaseId } from './store.ts';
 
@@ -42,7 +43,7 @@ export function beginEvidence(store: Store, repo: string, release: string) {
 
 export type Audit = ReturnType<typeof beginEvidence>;
 export async function auditedShift<T>(store: Store, repo: string, work: (audit: Audit) => Promise<T>) {
-  const release = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+  const release = execFileSync(trustedGit, ['rev-parse', '--verify', 'HEAD'], {
     cwd: new URL('../', import.meta.url), encoding: 'utf8', timeout: 5000 }).trim();
   store.startRun();
   const audit = beginEvidence(store, repo, release);
