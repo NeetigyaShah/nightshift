@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { main } from '../src/cli.ts';
-import { operatorStateDirectory } from '../src/state-path.ts';
+import { localTriageSession, operatorLocalTriageDirectory, operatorStateDirectory } from '../src/state-path.ts';
 import { Store } from '../src/store.ts';
 
 const unsafe = /^Error: Unsafe NightCrew state path or artifact$/;
@@ -39,10 +39,9 @@ test('operator selectors are strict descendants, not paths, SQLite URIs or optio
     assert.throws(() => operatorStateDirectory(input), unsafe);
   }
   assert.equal(operatorStateDirectory('pilot_A/phase-2'), join(root, 'pilot_A', 'phase-2'));
-  const session = operatorStateDirectory('pilot_A', true);
-  assert.match(session.slice(join(root, '.local-triage').length), /^[/\\][a-f0-9]{64}$/);
-  assert.notEqual(session, operatorStateDirectory('pilot_A'));
-  assert.equal(session, operatorStateDirectory('pilot_A', true));
+  assert.equal(operatorLocalTriageDirectory(), join(root, '.local-triage'));
+  assert.match(localTriageSession('pilot_A'), /^[a-f0-9]{64}$/);
+  assert.notEqual(localTriageSession('pilot_A'), localTriageSession('pilot_B'));
   assert.deepEqual(readdirSync(root), []);
   process.env.NIGHTCREW_STATE_ROOT = 'relative-root';
   assert.throws(() => operatorStateDirectory('pilot'), unsafe);
@@ -59,7 +58,7 @@ test('a checkout sibling reached through a link is rejected by CLI and Store', t
   assert.throws(() => operatorStateDirectory('alias/nested'), unsafe);
   const localParent = join(root, '.local-triage');
   symlinkSync(sibling, localParent, 'junction');
-  assert.throws(() => operatorStateDirectory('pilot', true), unsafe);
+  assert.throws(() => operatorLocalTriageDirectory(), unsafe);
   assert.throws(() => new Store(join(alias, 'nested')), unsafe);
   assert.deepEqual(readdirSync(sibling), []);
   process.env.NIGHTCREW_STATE_ROOT = alias;
