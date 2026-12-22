@@ -49,6 +49,12 @@ jobs:
         run: bash start.sh --tools-only
       - name: Run it again
         run: bash start.sh --tools-only
+      - name: Refuse a wrong token without repeating it
+        run: |
+          printf 'wrong-token-value\n' | timeout 60 bash start.sh me/fork > /tmp/start.txt 2>&1 || true
+          cat /tmp/start.txt
+          grep -q 'did not accept that token' /tmp/start.txt
+          ! grep -q wrong-token-value /tmp/start.txt
       - name: Test the whole path with real Tirion
         run: |
           export PATH=$HOME/.local/share/nightcrew/node-v22.24.0-linux-x64/bin:$HOME/.local/bin:$PATH

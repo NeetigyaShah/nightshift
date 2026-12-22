@@ -27,7 +27,7 @@ class Rejected extends Error {}
 
 const isTest = (path: string) => /(^|\/)(tests?|__tests__|specs?|__snapshots__|fixtures)\//i.test(path) || /\.(test|spec)\.[cm]?[jt]sx?$/i.test(path);
 const isDoc = (path: string) => /\.mdx?$/i.test(path);
-const isProtected = (path: string) => /^\.|(^|\/)\.(git|github|yarn|husky)/i.test(path) ||
+const isProtected = (path: string) => path.startsWith('.') || /(^|\/)\.(git|github|yarn|husky)/i.test(path) ||
   /(^|\/)(package\.json|[^/]*lock[^/]*\.(json|ya?ml)|yarn\.lock|tsconfig[^/]*\.json|[^/]+\.config\.[cm]?[jt]s)$/i.test(path) && !/(^|\/)fixtures\//.test(path);
 const secret = /github_pat_\w{20}|gh[opsu]_\w{20}|\bsk-[\w-]{20}|\bAKIA[A-Z\d]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY/;
 /** Model text shown on GitHub must not mention people, link other issues or hide markup. */
