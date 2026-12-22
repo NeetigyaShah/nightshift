@@ -381,7 +381,7 @@ async function createRuntime(raw: Obj, command: Command) {
       const schema = role === 'preflight' ? nonceSchema : role === 'build' ? editSchema : verdictSchema;
       const created = await run(['create', '--name', name, '--label', label, '--pull=never', '--interactive', '--init',
         '--read-only', '--read-only-tmpfs=false', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--network=none',
-        '--userns=private', '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private', '--user=0:0',
+        '--uidmap=0:0:1', '--gidmap=0:0:1', '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private', '--user=0:0',
         '--pids-limit=64', '--memory=512m', '--memory-swap=512m', '--cpu-period=100000', '--cpu-quota=100000', '--shm-size=16m',
         '--timeout=110', '--log-driver=none', '--http-proxy=false', '--unsetenv-all', '--no-hosts', '--image-volume=ignore',
         '--tmpfs=/run/nightcrew-repair:rw,nosuid,nodev,noexec,size=48m,mode=0700,uid=0,gid=0', '--hooks-dir=' + hooks,
