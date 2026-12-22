@@ -4,7 +4,9 @@ NightCrew is an open-source project for the [WeMakeDevs Night Shift hackathon](h
 
 ## Start with one command
 
-Point NightCrew at a fork you own. It works through that fork's issues and opens tested draft pull requests.
+Point NightCrew at a fork you own. It can create issues, labels, comments, branches and draft pull requests under your GitHub account. It never merges.
+
+**[Linux README: install, connect accounts and run your first issue](README-linux.md)** · [Tirion sign-in choices](README-linux.md#tirion-sign-in-options) · [Check status and restart](README-linux.md#4-watch-stop-and-continue)
 
 **Windows** (PowerShell, in this folder; it sets up Ubuntu in WSL when missing):
 
@@ -18,29 +20,11 @@ powershell -ExecutionPolicy Bypass -File start.ps1 OWNER/REPO
 bash start.sh OWNER/REPO
 ```
 
-Leave out `OWNER/REPO` to choose from a list of your forks. The first run installs the tools and asks for:
+Leave out `OWNER/REPO` to choose a fork on first launch. NightCrew asks for a fork-scoped GitHub token, Tirion sign-in, SonarQube Cloud settings and an issue import count. The Windows launcher runs the same [setup inside Ubuntu](README-linux.md#2-prepare-your-fork-and-accounts).
 
-1. **GitHub:** a fine-grained token for only that fork, typed at a hidden prompt. Permissions: Contents, Issues and Pull requests read/write. Your token must not include Workflows or Administration.
-2. **Tirion:** if your saved sign-in works, setup skips this step. Otherwise press **Enter** (`link`) to copy the subscription sign-in link into any browser on this computer, including a Windows browser when running in WSL. Type `open` to let Tirion try your default browser instead, or `device` for a ChatGPT code you can use on another device. Choose your provider and model in Tirion. Keep the terminal open and the link or code private. If the browser fails, retry with `link`. API-key providers use Tirion's own key prompt.
-3. **SonarQube Cloud:** a token, typed at a hidden prompt, and the project for the fork. Create the project at [sonarcloud.io/projects/create](https://sonarcloud.io/projects/create) with automatic analysis on. Vortex is used when the account has it.
-4. **Issues:** how many recent issues to copy from the original project into your fork.
+**This is a live run.** The first import prompt defaults to 25 issues. `--issues 0` skips imports but still processes eligible existing issues. For installation without starting work, use `bash start.sh --tools-only` inside Ubuntu.
 
-Then it runs for six hours. Run the same command again to continue after a stop or a restart; answers are remembered in `~/.config/nightcrew`, readable only by you.
-
-| Option | Effect |
-|---|---|
-| `--status` | Show each issue and its pull request |
-| `--hours 8` | Run for another length of time (default 6) |
-| `--parallel 3` | Work on up to 6 issues at once (default 2) |
-| `--issues 50` | Copy up to 50 more issues first |
-| `--change` | Enter the token, fork and SonarQube project again |
-
-For each issue NightCrew labels it, links a likely duplicate, or fixes it. A fix is published only when a new test fails on the original code and passes with the change, the full test suite passes, and a separate Tirion session approves the diff. If the original suite already fails in the sandbox, the pull request says so. The pull request stays a draft until SonarQube passes; SonarQube findings go back to Tirion for up to two more rounds. NightCrew never merges, never force-pushes and never writes to the original project.
-
-- Only issues opened by the token's owner are worked on. Add the label `nightcrew: hold` to keep one out.
-- Repository tests run without network access, your home folder or saved credentials. Changes to dependencies, lock files, configuration, CI files and dotfiles are refused.
-- Install and test commands are found automatically for Node.js repositories (npm, Yarn, pnpm; Jest, Vitest or `npm test`). For anything else, add `"commands": { "install": [...], "test": [...], "suite": [...] }` to `settings.json` in `~/.local/share/nightcrew/forks/OWNER--REPO/`. The changed test folders are added to the end of `test`.
-- Every run writes a timed log to `state/runs` in the same folder.
+The default run schedules work for six hours, two issues at a time. [Review the test and publication rules](README-linux.md#what-can-happen-to-an-issue) before starting: this launcher opens drafts before SonarQube passes and is separate from the stricter qualification workflow.
 
 ## Isolated triage worker (labels only)
 
