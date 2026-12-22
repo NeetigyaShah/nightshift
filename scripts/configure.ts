@@ -1,7 +1,8 @@
 // Called by setup-linux.sh. Reads credentials from the environment and writes owner-only files; prints no secret.
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { githubRest } from '../src/github-rest.ts';
 import { groups, record, validateTriageConfig } from '../src/issue-triage-config.ts';
@@ -10,10 +11,11 @@ import { createIssueGitHub } from '../src/issue-triage-github.ts';
 import { ownedFork, readProfile } from '../src/target-profile.ts';
 import type { Config } from '../src/types.ts';
 
-const { values } = parseArgs({ options: { profile: { type: 'string' }, home: { type: 'string' }, image: { type: 'string' },
+const { values } = parseArgs({ options: { target: { type: 'string', default: 'prettier' }, image: { type: 'string' },
   'model-url': { type: 'string' }, model: { type: 'string' }, 'worker-only': { type: 'boolean', default: false } } });
-const { home, image, model } = values, url = values['model-url'];
-if (!home || !image || !model || !url || !values.profile) throw new Error('Missing setup value');
+const home = join(homedir(), '.config', 'nightcrew');
+const { image, model } = values, url = values['model-url'];
+if (!image || !model || !url) throw new Error('Missing setup value');
 const secret = (value: string | undefined, name: string) => {
   // systemd EnvironmentFile parsing: refuse anything that would need quoting.
   if (value && !/^[\w.~+/=:-]{1,4096}$/.test(value)) throw new Error(`${name} contains unsupported characters`);
@@ -31,7 +33,7 @@ await save('worker.env', env({ TRIAGE_BIND_HOST: '127.0.0.1', TRIAGE_PORT: '8443
 const shared = { NIGHTCREW_TRIAGE_WORKER_TOKEN: workerToken, NODE_EXTRA_CA_CERTS: join(home, 'tls.crt') };
 if (values['worker-only']) await save('control.env', env(shared));
 else {
-  const token = process.env.GH_TOKEN, api = githubRest(token), profile = await readProfile(values.profile);
+  const token = process.env.GH_TOKEN, api = githubRest(token), profile = await readProfile(values.target);
   const fork = await ownedFork(api, profile);
   const existing = new Set<string>();
   for (let page = 1; page <= 20; page++) {
@@ -57,9 +59,9 @@ else {
   const remote = createIssueGitHub(profile.target, triage, token);
   await remote.preflight();
   await checkLabelPolicy(remote, triage);
-  const excerpts = await readPinnedExcerpts(remote, triage);
+  await readPinnedExcerpts(remote, triage);
   await save('config.json', `${JSON.stringify(config, null, 2)}\n`);
   await save('control.env', env({ ...shared, GH_TOKEN: secret(token, 'GitHub token'), NIGHTCREW_GITHUB_USER_LOGIN: fork.login }));
-  console.log(`GitHub ready: ${profile.target} as ${fork.login}, ${excerpts.length} evidence excerpts, labels and replies ${triage.effects.labels || triage.effects.reply ? 'as previously configured' : 'off'}`);
+  console.log('GitHub ready: token, fork, labels and pinned evidence verified');
 }
-console.log(`Private settings: ${resolve(home)}`);
+console.log('Private settings saved in ~/.config/nightcrew');

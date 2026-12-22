@@ -13,7 +13,7 @@ bash scripts/setup-linux.sh --model-url https://HOST/v1/chat/completions --model
 It asks for the token and the model key without displaying them, installs the tools, builds the isolated worker, checks the token and fork, creates missing labels in the fork, and asks the model one real test question. Labels and replies stay off. It ends by printing the commands that copy issues into the fork, start triage and show the report. It can be run again safely. Repairs and pull requests need the separate [repair worker and Vortex verifier](#provision-the-bundled-linux-repair-worker), which this script does not install.
 
 - Token permissions, limited to that one fork: Contents, Issues and Pull requests read/write; Commit statuses, Actions and Dependabot alerts read. Do not grant Workflows or Administration. NightCrew acts under your name, so protect `main` with a branch rule.
-- `targets/prettier.json` selects the fork, its source, the pinned evidence and the label policy. Copy it and pass `--profile` for another fork.
+- `targets/prettier.json` selects the fork, its source, the pinned evidence and the label policy. Add another reviewed file there and pass `--target NAME` for another fork.
 - `scripts/import-issues.ts` previews by default. With `--apply` it copies issues into your fork, records their origin and disables mentions and links that would notify people upstream. It never writes to the source.
 - Private files stay in `~/.config/nightcrew`. Carry the token to another machine separately; never commit it.
 

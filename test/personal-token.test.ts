@@ -54,9 +54,9 @@ test('publishing accepts exactly one identity and a fine-grained token for a use
 
 const profile = { source: 'up/stream', target: 'Fork-Owner/stream' } as TargetProfile;
 function hub(sourceBody: string, fork: object = {}) {
-  const made: { title: string; body: string }[] = [], posts: string[] = [];
+  const made: { title: string; body: string; user: { id: number } }[] = [], posts: string[] = [];
   const api: GitHubRest = async (path, body) => {
-    if (body) { posts.push(path); made.push(body as { title: string; body: string }); return { number: made.length }; }
+    if (body) { posts.push(path); made.push({ ...body as { title: string; body: string }, user: { id: 7 } }); return { number: made.length }; }
     if (path === '/user') return { id: 7, login: 'Fork-Owner', type: 'User' };
     if (path === '/repos/Fork-Owner/stream') return { id: 9, full_name: 'Fork-Owner/stream', fork: true, has_issues: true, archived: false,
       created_at: '2026-12-01T00:00:00Z', owner: { id: 7 }, parent: { full_name: 'up/stream' }, ...fork };
@@ -75,6 +75,9 @@ test('importing is repeatable, stays in the fork and skips pull requests', async
   assert.equal((await importIssues(h.api, profile, { limit: 1, apply: true, ...quiet })).created, 1);
   assert.deepEqual(await importIssues(h.api, profile, { limit: 9, apply: true, ...quiet }), { created: 1, alreadyPresent: 1 });
   assert.equal((await importIssues(h.api, profile, { limit: 9, apply: true, ...quiet })).created, 0);
+  const forged = hub('text');
+  forged.made.push({ title: 'x', body: '<!-- nightcrew-import up/stream 30 -->', user: { id: 8 } });
+  assert.equal((await importIssues(forged.api, profile, { limit: 9, apply: false, ...quiet })).created, 2, 'another user cannot suppress a copy');
   assert.ok(h.posts.every(path => path === '/repos/Fork-Owner/stream/issues'));
 });
 

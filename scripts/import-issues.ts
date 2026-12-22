@@ -37,7 +37,7 @@ export function quoteBody(text: string): string {
 
 export async function importIssues(api: GitHubRest, profile: TargetProfile, options: { limit: number; label?: string; apply: boolean;
   pause?: () => Promise<unknown>; log?: (line: string) => void }) {
-  const { login } = await ownedFork(api, profile);
+  const { userId } = await ownedFork(api, profile);
   const pause = options.pause ?? (() => delay(8_000)); // Stays under GitHub's 500 creations per hour.
   const log = options.log ?? console.log;
   const pages = async function* (path: string) {
@@ -50,7 +50,8 @@ export async function importIssues(api: GitHubRest, profile: TargetProfile, opti
     throw new Error('Issue list too long');
   };
   const done = new Set<number>();
-  for await (const row of pages(`/repos/${profile.target}/issues?state=all&creator=${encodeURIComponent(login)}`)) {
+  for await (const row of pages(`/repos/${profile.target}/issues?state=all`)) {
+    if (String(record(row.user)?.id) !== userId) continue; // Nobody else can mark an issue as already copied.
     const match = /<!-- nightcrew-import (\S+) (\d+) -->\s*$/.exec(String(row.body ?? ''));
     if (match?.[1]?.toLowerCase() === profile.source.toLowerCase()) done.add(Number(match[2]));
   }
@@ -75,10 +76,10 @@ export async function importIssues(api: GitHubRest, profile: TargetProfile, opti
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { values } = parseArgs({ options: { profile: { type: 'string', default: 'targets/prettier.json' }, limit: { type: 'string', default: '25' },
+  const { values } = parseArgs({ options: { target: { type: 'string', default: 'prettier' }, limit: { type: 'string', default: '25' },
     label: { type: 'string' }, apply: { type: 'boolean', default: false } } });
   const limit = Number(values.limit);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2000) throw new Error('--limit must be 1 to 2000');
-  const result = await importIssues(githubRest(process.env.GH_TOKEN), await readProfile(values.profile), { limit, label: values.label, apply: values.apply });
+  const result = await importIssues(githubRest(process.env.GH_TOKEN), await readProfile(values.target), { limit, label: values.label, apply: values.apply });
   console.log(JSON.stringify({ ...result, applied: values.apply }));
 }

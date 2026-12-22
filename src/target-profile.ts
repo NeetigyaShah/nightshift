@@ -1,13 +1,17 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { record, utc, type TriageConfig } from './issue-triage-config.ts';
 import type { GitHubRest } from './github-rest.ts';
 
 export type TargetProfile = { source: string; target: string } & Pick<TriageConfig, 'commit' | 'evidence' | 'policy'>;
 const slug = /^[a-z\d][a-z\d-]{0,38}\/(?!\.{1,2}$)[a-z\d_.-]{1,100}$/i;
 
-/** Field contents are validated again by validateTriageConfig before use. */
-export async function readProfile(path: string): Promise<TargetProfile> {
-  const value = record(JSON.parse(await readFile(path, 'utf8')));
+const directory = new URL('../targets/', import.meta.url);
+
+/** Selects a reviewed file from targets/ by name; a caller never supplies a path. Field contents are validated again by validateTriageConfig before use. */
+export async function readProfile(name: string): Promise<TargetProfile> {
+  const file = (await readdir(directory)).find(entry => entry === `${name}.json`);
+  if (!file) throw new Error('Unknown target; add its reviewed JSON file to targets/');
+  const value = record(JSON.parse(await readFile(new URL(file, directory), 'utf8')));
   if (!value || typeof value.source !== 'string' || typeof value.target !== 'string' || !slug.test(value.source) || !slug.test(value.target) ||
       value.source.toLowerCase() === value.target.toLowerCase()) throw new Error('Invalid target profile');
   return value as TargetProfile;

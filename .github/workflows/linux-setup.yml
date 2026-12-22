@@ -22,7 +22,7 @@ jobs:
           mkdir -p ~/.config/systemd/user/nightcrew-worker.service.d
           printf '[Service]\nEnvironment=NODE_EXTRA_CA_CERTS=%s\n' "$home/tls.crt" > ~/.config/systemd/user/nightcrew-worker.service.d/fake-model.conf
           echo fixture-model-key > /tmp/model-key
-          nohup node test/fixtures/fake-model.mjs "$home/tls.key" "$home/tls.crt" > /tmp/fake-model.log 2>&1 &
+          nohup node test/fixtures/fake-model.mjs > /tmp/fake-model.log 2>&1 &
       - name: Show container errors (fixture data only)
         run: |
           sed -i -e "s/err += chunk.length;/process.stderr.write(chunk); err += chunk.length;/" \

@@ -8,16 +8,16 @@ die() { printf 'Setup stopped: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-profile=$root/targets/prettier.json home=$HOME/.config/nightcrew tools=$HOME/.local/share/nightcrew
+target=prettier home=$HOME/.config/nightcrew tools=$HOME/.local/share/nightcrew
 model_url='' model='' token_file='' key_file='' worker_only=''
 while (($#)); do
   case $1 in
-    --model-url|--model|--token-file|--model-key-file|--profile) (($# > 1)) || die "$1 needs a value" ;;&
+    --model-url|--model|--token-file|--model-key-file|--target) (($# > 1)) || die "$1 needs a value" ;;&
     --model-url) model_url=$2; shift 2 ;;
     --model) model=$2; shift 2 ;;
     --token-file) token_file=$2; shift 2 ;;
     --model-key-file) key_file=$2; shift 2 ;;
-    --profile) profile=$(realpath "$2"); shift 2 ;;
+    --target) target=$2; shift 2 ;;
     --worker-only) worker_only=1; shift ;;
     *) die "unknown option $1" ;;
   esac
@@ -60,16 +60,16 @@ case $(uname -m) in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) die 'unsupport
 node=$tools/node-$version-linux-$arch/bin/node
 if [[ ! -x $node ]]; then
   mkdir -p "$tools"; work=$(mktemp -d); name=node-$version-linux-$arch.tar.xz
-  curl -fsSL "https://nodejs.org/dist/$version/$name" -o "$work/$name"
-  curl -fsSL "https://nodejs.org/dist/$version/SHASUMS256.txt" | grep " $name\$" >"$work/sum"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://nodejs.org/dist/$version/$name" -o "$work/$name"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://nodejs.org/dist/$version/SHASUMS256.txt" | grep " $name\$" >"$work/sum"
   (cd "$work" && sha256sum -c --quiet sum) || die 'Node download did not match its checksum'
   tar -xJf "$work/$name" -C "$tools"; rm -rf "$work"
 fi
 export PATH=$(dirname "$node"):$HOME/.local/bin:$PATH
-(cd "$root" && npm ci --no-audit --no-fund --silent)
+(cd "$root" && npm ci --ignore-scripts --no-audit --no-fund --silent)
 
 say 'Installing Tirion'
-command -v tirion >/dev/null || curl -fsSL https://raw.githubusercontent.com/tirioncode/tirion/main/install.sh | sh -s -- --no-app
+command -v tirion >/dev/null || curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/tirioncode/tirion/main/install.sh | sh -s -- --no-app
 tirion=$(readlink -f "$(command -v tirion)")
 [[ $(head -c 4 "$tirion") == $'\x7fELF' ]] || die "$tirion is not the Tirion program itself"
 
@@ -93,7 +93,7 @@ if ! openssl x509 -checkend 2592000 -noout -in "$home/tls.crt" >/dev/null 2>&1; 
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 -subj /CN=localhost \
     -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout "$home/tls.key" -out "$home/tls.crt" 2>/dev/null
 fi
-GH_TOKEN=$token NIGHTCREW_MODEL_API_KEY=$key node "$root/scripts/configure.ts" --profile "$profile" --home "$home" \
+GH_TOKEN=$token NIGHTCREW_MODEL_API_KEY=$key node "$root/scripts/configure.ts" --target "$target" \
   --image "$image" --model-url "$model_url" --model "$model" ${worker_only:+--worker-only}
 unset token key
 
@@ -143,8 +143,8 @@ cat <<U
 
 Setup finished. Nothing has been posted to any issue. Next, from $root:
   1. Copy issues:   set -a; . $home/control.env; set +a; export PATH=$(dirname "$node"):\$PATH
-                    node scripts/import-issues.ts --profile $profile --limit 25           (preview)
-                    node scripts/import-issues.ts --profile $profile --limit 25 --apply   (copy)
+                    node scripts/import-issues.ts --target $target --limit 25           (preview)
+                    node scripts/import-issues.ts --target $target --limit 25 --apply   (copy)
   2. Start triage:  systemctl --user enable --now nightcrew
   3. See results:   node src/cli.ts report --config $home/config.json
   4. Turn labels on after reviewing: set "labels": true in $home/config.json, then
