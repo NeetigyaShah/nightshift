@@ -8,6 +8,7 @@ import { TriageFault } from './issue-triage-http.ts';
 import { reviewHistory } from './issue-history-review.ts';
 import { proveHistory } from './issue-history-proof.ts';
 import { publishHistory } from './issue-history-effects.ts';
+import { step } from './workflow-log.ts';
 
 const stages = ['adjudicate', 'deliver'] as const;
 const graph = defineWorkflow({ id: 'nightcrew-issue-history-v1', name: 'NightCrew issue history review',
@@ -82,6 +83,7 @@ export function createHistoryFlow(ctx: Options) {
     };
 
     try {
+      step('history-review', 'started', row.number);
       await checkLive();
       historyRemote ??= createIssueGitHub(slug, { ...config, app: { ...config.app, ...history.app },
         effects: { labels: false, reply: false } }, pem, ctx.fetcher);
@@ -127,7 +129,8 @@ export function createHistoryFlow(ctx: Options) {
       };
       const steps = {
         async adjudicate() {
-          if (currentReview()) return;
+          if (currentReview()) { step('history-equivalence-review', 'skipped', row.number); return; }
+          step('history-equivalence-review', 'started', row.number);
           let proofReason: string | undefined;
           let verifiedMerge: { number: number; fix: string } | undefined;
           const finding = await reviewHistory({ db: journal.db, repo: packet.repository, subject: packet.issue, candidates: result.candidates,
@@ -158,25 +161,37 @@ export function createHistoryFlow(ctx: Options) {
               const bindingKey = `${history.repositoryId}:${row.number}:${row.revision}:${fix}`;
               const scenario = ctx.env.NIGHTCREW_HISTORY_SCENARIO_BINDING === bindingKey
                 ? ctx.env.NIGHTCREW_HISTORY_SCENARIO : undefined;
-              const proof = !scenario || !isAbsolute(scenario) ? { status: 'uncertain' as const, reason: 'scenario-unavailable' }
-                : await proveHistory(ctx.repoPath, fix, config.commit, scenario, 20);
+              if (!scenario || !isAbsolute(scenario)) {
+                step('history-regression-proof', 'skipped', row.number);
+                proofReason = 'scenario-unavailable';
+                return { status: 'uncertain' as const, reason: proofReason };
+              }
+              step('history-regression-proof', 'started', row.number);
+              const proof = await proveHistory(ctx.repoPath, fix, config.commit, scenario, 20)
+                .catch((error: unknown) => { step('history-regression-proof', 'failed', row.number); throw error; });
+              step('history-regression-proof', proof.status === 'uncertain' ? 'blocked' : 'completed', row.number);
               proofReason = proof.reason;
               return proof;
             },
           });
-          if (blocked) return;
+          if (blocked) { step('history-equivalence-review', 'blocked', row.number); return; }
           await checkLive();
           const target = finding.target;
           save({ mode, finding, discussions, policyDigest, evidenceReasons: [...new Set([finding.reason, ...(proofReason ? [proofReason] : [])])],
             ...(target ? { authoritativeUrl: `https://github.com/${slug}/${target.kind === 'pull' ? 'pull' : 'issues'}/${target.number}` } : {}) });
+          step('history-equivalence-review', 'completed', row.number);
+          step(finding.status === 'duplicate' ? 'history-decision-duplicate' : finding.status === 'regression' ? 'history-decision-regression' :
+            finding.status === 'already-fixed' ? 'history-decision-already-fixed' : 'history-decision-uncertain', 'completed', row.number);
         },
         async deliver() {
           const review = currentReview();
-          if (!review || blocked || review.effects) return;
+          if (!review || blocked) return;
+          if (review.effects) { step('history-effects', 'skipped', row.number); return; }
           await checkLive();
           const { finding } = review;
-          if (mode !== 'publish' || finding.status === 'uncertain') { save({ ...review, effects: [] }); return; }
-          if (finding.target?.kind === 'pull' && await mergeCommit(finding.target.number) !== finding.fix) return;
+          if (mode !== 'publish' || finding.status === 'uncertain') { save({ ...review, effects: [] }); step('history-effects', 'skipped', row.number); return; }
+          if (finding.target?.kind === 'pull' && await mergeCommit(finding.target.number) !== finding.fix) { step('history-effects', 'blocked', row.number); return; }
+          step('history-effects', 'started', row.number);
           const effects = await publishHistory(finding, { journal, row, remote, config, slug, now, assertOwned, assertPolicy: checkPolicy,
             revalidate: async () => {
               if (review.policyDigest !== policyDigest || !review.discussions?.[row.number] ||
@@ -194,6 +209,12 @@ export function createHistoryFlow(ctx: Options) {
               catch { interrupted = true; throw new TriageFault('fixture-interrupted'); }
             } : undefined,
           });
+          if (!interrupted) {
+            if (!effects.length) step('history-effects', 'skipped', row.number);
+            for (const effect of effects) {
+              step('history-effects', effect.status === 'confirmed' ? 'confirmed' : effect.status === 'not-attempted' ? 'skipped' : 'blocked', row.number);
+            }
+          }
           if (interrupted || blocked || effects.some(effect => effect.status === 'stale')) return;
           save({ ...review, retryAt: undefined, effects: effects.map(effect => {
             const receipt = effect.status === 'confirmed' || effect.reason === 'effect-already-confirmed'
@@ -208,6 +229,11 @@ export function createHistoryFlow(ctx: Options) {
           assertOwned();
           try { await steps[stage](); }
           catch (error) {
+            if (!interrupted) {
+              const failure = blocked ? 'blocked' : 'failed';
+              if (stage === 'deliver') step('history-effects', error instanceof TriageFault && error.delayMs !== undefined ? 'waiting' : failure, row.number);
+              else step('history-equivalence-review', failure, row.number);
+            }
             const review = currentReview();
             if (review && error instanceof TriageFault && error.delayMs !== undefined) {
               save({ ...review, retryAt: now() + Math.max(1000, error.delayMs) });
@@ -219,8 +245,10 @@ export function createHistoryFlow(ctx: Options) {
       const runner = new AgentWorkflowRunner({ runtime: new OmegaRuntime({ tools: registry }) });
       const outcome = await runner.run(graph, { input: { caseId: row.id, generation } });
       if (outcome && outcome.status !== 'succeeded') throw new TriageFault('history-workflow-blocked');
+      if (!interrupted) step('history-review', blocked ? 'blocked' : currentReview()?.effects ? 'completed' : 'waiting', row.number);
     } catch {
       ctx.assertOwned();
+      if (!interrupted) step('history-review', blocked ? 'blocked' : 'failed', row.number);
       journal.store.log('triage.history.deferred', { repository: slug, issue: row.number,
         reason: blocked ? 'history-policy-or-subject-changed' : 'history-workflow-blocked', generation });
     }

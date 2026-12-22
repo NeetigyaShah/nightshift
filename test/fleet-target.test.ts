@@ -12,6 +12,7 @@ import { defaultServices } from '../src/crew.ts';
 import type { Config } from '../src/types.ts';
 import { protocolFixture } from './fixtures/issue-triage-protocol.ts';
 import { base, rule, path } from './sonar-evidence-fixture.ts';
+import { withSteps } from '../src/workflow-log.ts';
 
 test('target issue polls only that issue and never sweeps or dispatches others', async () => {
   const f = await protocolFixture();
@@ -28,6 +29,40 @@ test('target issue polls only that issue and never sweeps or dispatches others',
     assert.deepEqual(entries.map(entry => entry.issue), ['https://github.com/fixture/triage/issues/2']);
     await assert.rejects(runIssueTriage(f.config as unknown as Config, true, { ...f.ports, targetIssue: 0 }), /invalid-target-issue/);
     assert.equal(f.asks.length, 2);
+  } finally { await f.close(); }
+});
+
+test('targeted triage records only executed steps and reconciles the interrupted effect on restart', async () => {
+  const f = await protocolFixture();
+  try {
+    f.issue(1, 'bug'); f.issue(2, 'docs');
+    const config = f.config as unknown as Config;
+    const trace = async (ports: Parameters<typeof runIssueTriage>[2]) => {
+      const events: string[] = [];
+      try {
+        await withSteps((name, outcome, issue) => { events.push(`${name}:${outcome}:${issue ?? ''}`); },
+          () => runIssueTriage(config, true, { ...f.ports, ...ports, targetIssue: 2 }));
+      } catch (error) {
+        assert.match(String(error), /fixture-interrupted/);
+        events.push('interrupted');
+      }
+      return events;
+    };
+    const interrupted = await trace({ afterDispatch: () => { throw new Error('fixture interruption'); } });
+    // Started but unfinished: the process stopped after dispatch and before any receipt, so nothing claims delivery.
+    assert.deepEqual(interrupted, [
+      'triage-preflight:started:2', 'triage-preflight:completed:2', 'triage-discovery:started:2', 'triage-discovery:completed:2',
+      'triage-detective:started:2', 'triage-detective:completed:2', 'triage-investigator:started:2', 'triage-investigator:completed:2',
+      'triage-effects-decision:completed:2', 'triage-effects-delivery:started:2', 'interrupted',
+    ]);
+    const resumed = (await trace({})).filter(event => !event.startsWith('triage-discovery:') && !event.endsWith(':skipped:2'));
+    assert.deepEqual(resumed, [
+      'triage-preflight:started:2', 'triage-preflight:completed:2', 'triage-checkpoint:resumed:2', 'triage-effects-decision:completed:2',
+      'triage-effects-reconcile:started:2', 'triage-effects-reconcile:confirmed:2', 'triage-case:completed:2',
+    ]);
+    // Role calls and the remote write happened once, and the untargeted issue never appears in the trace.
+    assert.deepEqual(f.asks.map(ask => ask.title), ['docs', 'docs']);
+    assert.deepEqual(f.effects, [{ number: 2, name: 'type: docs' }]);
   } finally { await f.close(); }
 });
 

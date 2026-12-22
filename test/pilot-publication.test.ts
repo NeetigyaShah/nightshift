@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { main } from '../src/cli.ts';
 import { run, type Services } from '../src/crew.ts';
+import { publishPilot } from '../src/pilot-publication.ts';
+import { withSteps } from '../src/workflow-log.ts';
 import { readPilotOutcome } from '../src/pilot-outcome.ts';
 import { linkedPilotInspection } from '../src/sonar-pilot-inspection.ts';
 import { pilotCaseId } from '../src/store.ts';
@@ -54,7 +56,12 @@ test('settled pilot is no-write; explicit exact approval gates and reconciles th
     verify: async () => ({ passed: true, reason: 'independent checks complete', evidence: ['actual fixture check'], regression: after }),
     publish: async () => assert.fail('pilot invoked publisher'),
   };
-  await run(pilotConfig, { once: true, services });
+  const trace: string[] = [];
+  await withSteps((name, outcome, issue) => { trace.push(`${name}:${outcome}:${issue}`); }, () => run(pilotConfig, { once: true, services }));
+  // Each executed stage is traced once, in order, bound to the issue; nothing is published or reused.
+  assert.deepEqual(trace, ['case-discovery:started:3', 'case-discovery:completed:3', 'case-history:started:3', 'case-history:completed:3',
+    'case-assessment:started:3', 'case-assessment:completed:3', 'case-repair-attempt:started:3', 'case-repair-attempt:completed:3',
+    'case-verification-attempt:started:3', 'case-verification-attempt:completed:3', 'case-handover:started:3', 'case-handover:completed:3']);
   assert.equal(readPilotOutcome(stateDir, pilot, project).outcome, 'local-inspection-recorded');
   assert.equal('publicationHandoff' in readPilotOutcome(stateDir, pilot, project), false);
 
@@ -128,7 +135,9 @@ test('settled pilot is no-write; explicit exact approval gates and reconciles th
     await main(['pilot-publish', '--pilot-config', pilotFile, '--config', configFile, '--base', base, '--candidate', head],
       { pilotPublicationFixture: fixture, print: value => { line = value; } });
     assert.doesNotMatch(line, /PRIVATE-|fixture-task|worktree|github\.com|wrong count/);
-    return JSON.parse(line);
+    const { time, ...result } = JSON.parse(line);
+    assert.equal(new Date(time).toISOString(), time);
+    return result;
   }
   assert.equal((await request('c'.repeat(40))).status, 'blocked');
   assert.equal(commands, 0);
@@ -145,6 +154,14 @@ test('settled pilot is no-write; explicit exact approval gates and reconciles th
   assert.equal(recovered.pullRequest, 1);
   const callsAfterRecovery = commands;
   assert.deepEqual(await request(), recovered);
+  assert.equal(commands, callsAfterRecovery);
+  // A direct replay reuses the receipt: gates are confirmed, but no publisher or GitHub step is attempted.
+  const replay: string[] = [];
+  const replayed = await withSteps((name, outcome) => { replay.push(`${name}:${outcome}`); },
+    () => publishPilot(pilotConfig, config, { base, candidate }, { assertConfig: async () => {}, fixture }));
+  assert.equal(replayed.status, 'published');
+  assert.deepEqual(replay, ['pilot-publication-scope:confirmed', 'pilot-publication-approval:confirmed', 'pilot-publication-lease:confirmed',
+    'pilot-publication-authority:confirmed', 'pilot-publication-receipt:skipped']);
   assert.equal(commands, callsAfterRecovery);
   assert.deepEqual([scans, pushes, posts], [1, 1, 1]);
   const report = readPilotOutcome(stateDir, pilot, project);

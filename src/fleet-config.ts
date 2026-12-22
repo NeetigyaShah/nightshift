@@ -45,9 +45,9 @@ export function fleetPathWithin(path: string, scope: readonly string[]) {
 }
 const stripSlash = (path: string) => path.endsWith('/') ? path.slice(0, -1) : path;
 
-function tokens(value: unknown, max: number, unique = true): string[] | undefined {
+function tokens(value: unknown, max: number): string[] | undefined {
   if (!Array.isArray(value) || !value.length || value.length > max) return;
-  return unique && new Set(value).size !== value.length ? undefined : value;
+  return new Set(value).size !== value.length ? undefined : value;
 }
 
 /** Pure manifest validation. Throws a path-free error. */
@@ -118,9 +118,9 @@ function json(bytes: Buffer, reason: string): Record<string, unknown> {
   try { const value: unknown = JSON.parse(decode(bytes)); if (object(value)) return value; } catch { /* refused below */ }
   return refuse(reason);
 }
-const scoped = (rows: unknown, paths: readonly string[], key: 'before' | 'after' | 'both' = 'both') =>
+const scoped = (rows: unknown, paths: readonly string[]) =>
   Array.isArray(rows) && rows.length > 0 && rows.length <= 100 && rows.every(row => object(row) &&
-    (['before', 'after'] as const).every(k => (key !== 'both' && key !== k) || (typeof row[k] === 'string' && safeFleetPath(row[k]) && fleetPathWithin(row[k], paths))));
+    (['before', 'after'] as const).every(k => safeFleetPath(row[k]) && fleetPathWithin(row[k], paths)));
 
 function validate(fleet: FleetConfig, entry: FleetCase, plans: FleetPlans, stateDir: string, files: Record<typeof stateNames[number], Buffer>) {
   const need = (ok: unknown, reason: string) => { if (!ok) refuse(reason); };

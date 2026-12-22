@@ -8,6 +8,8 @@ import { main } from '../src/cli.ts';
 import { runSonarIntake, sonarIntakeReport, type SonarIntakePorts } from '../src/sonar-intake-runtime.ts';
 import { pilotPublicationStage } from '../src/pilot-outcome.ts';
 import { pilotCaseId, Store } from '../src/store.ts';
+import type { Config } from '../src/types.ts';
+import { withSteps } from '../src/workflow-log.ts';
 
 const sha = 'a'.repeat(40), rule = 'ts:S1192', branch = 'work/baseline', project = 'demo';
 const path = 'src/demo.ts', component = `${project}:${path}`;
@@ -227,8 +229,77 @@ async function assertNoEffects(f: Fixture) {
     assert.deepEqual(s.db.prepare('SELECT * FROM status').all(), []);
   });
   assert.deepEqual(await readdir(f.checkout), []);
-  assert.ok(!(await readdir(f.stateDir)).includes('runs'));
+  // A standalone CLI run records only its private step log; no status rows or other run files.
+  const runs = await readdir(join(f.stateDir, 'runs')).catch(() => []);
+  assert.ok(runs.every(name => /^steps-[0-9a-f-]+\.jsonl$/u.test(name)), runs.join(','));
 }
+
+async function trace(f: Fixture, ticks: number, between: (tick: number) => void = () => {}) {
+  const ticksSeen: string[][] = [];
+  for (let tick = 0; tick < ticks; tick++) {
+    between(tick);
+    const seen: string[] = [];
+    await withSteps((name, outcome, issue) => { seen.push(`${name}:${outcome}${issue === undefined ? '' : `:${issue}`}`); },
+      () => runSonarIntake(f.config as unknown as Config, true, f.ports));
+    ticksSeen.push(seen);
+  }
+  return ticksSeen;
+}
+
+test('trace names the executed intake steps, resumes from the checkpoint and never logs what was skipped', async t => {
+  const f = await fixture(t, 101);
+  const seen = await trace(f, 3);
+  assert.deepEqual(seen, [
+    ['sonar-intake-preflight:started', 'sonar-intake-preflight:completed', 'sonar-intake-inventory-page:started', 'sonar-intake-inventory-page:completed'],
+    ['sonar-intake-inventory-page:resumed', 'sonar-intake-preflight:started', 'sonar-intake-preflight:completed',
+      'sonar-intake-inventory-page:started', 'sonar-intake-inventory-page:completed'],
+    ['sonar-intake-coverage:resumed', 'sonar-intake-preflight:started', 'sonar-intake-preflight:completed',
+      'sonar-intake-coverage:started', 'sonar-intake-coverage:completed', 'sonar-intake-selection:started', 'sonar-intake-selection:completed',
+      'sonar-intake-exact-finding-check:started', 'sonar-intake-exact-finding-check:completed', 'sonar-case-admission:skipped'],
+  ]);
+  const before = await readdir(f.stateDir);
+  const report: string[] = [];
+  await withSteps((name, outcome) => { report.push(`${name}:${outcome}`); }, async () => { sonarIntakeReport(f.config as unknown as Config); });
+  assert.deepEqual(report, []);
+  assert.deepEqual(await readdir(f.stateDir), before);
+  assert.doesNotMatch(JSON.stringify(seen), /PRIVATE_|fixture-token|demo/);
+});
+
+test('trace reports provider waits and drift as waiting or blocked, not as progress', async t => {
+  const f = await fixture(t, 101);
+  const seen = await trace(f, 3, tick => { if (tick === 1) f.settings.http = 503; });
+  assert.deepEqual(seen[1], ['sonar-intake-inventory-page:resumed', 'sonar-intake-preflight:started', 'sonar-intake-preflight:waiting']);
+  assert.deepEqual(seen[2], ['sonar-intake-retry-backoff:waiting']);
+  const g = await fixture(t, 101);
+  const drift = await trace(g, 2, tick => { if (tick === 1) g.settings.analysis = 'analysis-2'; });
+  assert.deepEqual(drift[1], ['sonar-intake-inventory-page:resumed', 'sonar-intake-preflight:started', 'sonar-intake-preflight:blocked']);
+  const again = await trace(g, 1);
+  assert.deepEqual(again[0], ['sonar-intake-terminal:skipped']);
+});
+
+test('trace follows a linked case through review, independent refresh and the link with its issue number', async t => {
+  const f = await fixture(t);
+  pilot(f);
+  const seen = await trace(f, 2);
+  assert.deepEqual(seen[1], [
+    'sonar-intake-coverage:resumed', 'sonar-intake-preflight:started', 'sonar-intake-preflight:completed', 'sonar-intake-coverage:started', 'sonar-intake-coverage:completed',
+    'sonar-intake-selection:started', 'sonar-intake-selection:completed', 'sonar-intake-exact-finding-check:started',
+    'sonar-intake-exact-finding-check:completed', 'sonar-case-read:started', 'sonar-case-read:completed',
+    'sonar-case-canonical-check:started', 'sonar-case-canonical-check:completed:7', 'sonar-case-cause-review:started:7',
+    'sonar-case-cause-review:completed:7', 'sonar-case-refresh:started:7', 'sonar-case-refresh:completed:7',
+    'sonar-case-admission:started:7', 'sonar-case-admission:completed:7', 'sonar-case-link:started:7', 'sonar-case-link:completed:7']);
+});
+
+test('trace blocks a case that fails independent review without recording a link', async t => {
+  const f = await fixture(t);
+  const p = pilot(f);
+  f.ports.caseEvidence = { ...p.evidence, reviewSameCause: async () => undefined };
+  const seen = await trace(f, 2);
+  assert.deepEqual(seen[1].slice(-3), ['sonar-case-canonical-check:completed:7', 'sonar-case-cause-review:started:7',
+    'sonar-case-cause-review:blocked:7']);
+  assert.ok(!seen[1].some(s => s.startsWith('sonar-case-link') || s.startsWith('sonar-case-refresh')));
+  assert.deepEqual(links(f), []);
+});
 
 test('run and report attach a reviewed finding to the existing pilot case and replay without dispatch', async t => {
   const f = await fixture(t);

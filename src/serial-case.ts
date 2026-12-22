@@ -1,4 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { Work } from './fleet-evidence.ts';
+import { step } from './workflow-log.ts';
+import type { RelatedPull } from './fleet-scheduler.ts';
 import { defaultServices, run, type Services } from './crew.ts';
 import { issueSignal } from './discovery.ts';
 import { hashTriage, record, triageScope, validateTriageConfig } from './issue-triage-config.ts';
@@ -62,7 +65,8 @@ export function conclusiveNonAction(journal: TriageJournal, triage: NonNullable<
   return status === 'duplicate' || status === 'already-fixed' ? `history-${status}` : undefined;
 }
 
-type Plans = { triage: Config; pilot: Config; sonar: Config; publisher?: Config; fleet?: true };
+type Plans = { triage: Config; pilot: Config; sonar: Config; publisher?: Config; fleet?: true;
+  related?: RelatedPull[]; record?: (stage: Work) => void };
 export function serialScope(plans: Plans) {
   const { triage, pilot, sonar } = plans;
   const settings = validateTriageConfig(triage), scanner = validateSonarIntakeConfig(sonar);
@@ -84,7 +88,9 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
   const triagePorts = { assertPolicy: assertConfig, ...(plans.fleet ? { targetIssue: target.issue } : {}) };
   const tick = fixture?.tick ?? ((config: Config) => run(config, { once: true, triagePorts }));
   await assertConfig();
+  plans.record?.('triage-start');
   await tick(plans.triage);
+  plans.record?.('triage-complete');
   const journal = new TriageJournal(plans.pilot.stateDir, triageScope(plans.triage, settings), !!fixture);
   const { store } = journal;
   try {
@@ -105,8 +111,15 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
       const idle = !store.state(id) && !store.output(id, 'serial-sonar') && !store.output(id, 'serial-finding') &&
         !store.output(id, pilotPublicationStage);
       const reason = plans.fleet && idle && seen.issue ? conclusiveNonAction(journal, settings, seen.issue) : undefined;
+      if (reason === 'history-duplicate') plans.record?.('duplicate');
+      else if (reason === 'history-already-fixed') plans.record?.('already-fixed');
+      else if (reason === 'maintainer-hold' || reason === 'issue-closed' || reason === 'issue-locked') plans.record?.(reason);
+      else if (!reason) plans.record?.('history-held');
+      step('serial-admission', reason ? 'skipped' : 'waiting', target.issue);
       return reason ? { status: 'no-repair', reason, caseId: id } : { status: 'held', reason: 'triage-or-history-not-admitted' };
     }
+    plans.record?.('history-admitted');
+    step('serial-admission', 'completed', target.issue);
     const binding = { scope: scanner.key, ...selected.receipt };
     store.db.exec('BEGIN IMMEDIATE');
     try {
@@ -122,11 +135,13 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
       store.db.exec('COMMIT');
     } catch (error) { store.db.exec('ROLLBACK'); throw error; }
     await assertConfig();
+    plans.record?.('sonar-start');
     await tick(plans.sonar);
     const scan = sonarIntakeReport(plans.sonar);
     if (scan.caseLink?.canonicalCase !== id || scan.caseLink.issueNumber !== target.issue || !scan.coverage.confirmed || !scan.selected) {
       return { status: 'held', reason: scan.caseLinkRefusal ?? scan.reason, caseId: id, signalId: selected.signal.id, scan };
     }
+    plans.record?.('sonar-linked');
     const finding = { key: scan.selected.key, version: scan.selected.version, ref: scan.selected.ref,
       line: scan.selected.line, path: scan.identity.path, rule: scan.identity.rule };
     const previous = store.output(id, 'serial-finding');
@@ -140,8 +155,19 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
     };
     const services = fixture?.services ?? defaultServices;
     if (store.state(id)?.status !== 'done') {
+      plans.record?.('repair-start');
       await run(plans.pilot, { once: true, store, serialBinding: binding, services: { ...services,
         discover: async () => ({ signals: [selected.signal], errors: [] }),
+        async history(...args) {
+          const found = await services.history(...args);
+          // Share confirmed dispositions, never another issue's private transcript or authority.
+          for (const prior of plans.related ?? []) {
+            const url = `https://github.com/${repo.slug}/pull/${prior.number}`;
+            if (!found.related.some(row => row.url === url)) found.related.push({ number: prior.number, type: 'pull',
+              state: prior.status, title: `NightCrew work on issue #${prior.issue}`, body: '', url });
+          }
+          return found;
+        },
         preflightPilot: async (config, repo) => {
           await verify();
           const scenario = pilotScenario(await services.preflightPilot(config, repo));
@@ -152,11 +178,13 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
       } });
     }
     const pilot = readPilotOutcome(plans.pilot.stateDir, target, repo.sonarProject);
+    if (pilot.outcome === 'local-inspection-recorded') plans.record?.('inspection-complete');
     if (plans.publisher && pilot.outcome === 'local-inspection-recorded') {
       const { approval } = readPilotPublication(plans.pilot.stateDir, target, project);
       if (!approval || approval.caseId !== id || approval.repair.base !== settings.commit) {
         return { status: 'held', reason: 'publication-approval-unavailable', pilot, scan };
       }
+      plans.record?.('publication-start');
       const publication = await publishPilot(plans.pilot, plans.publisher,
         { base: settings.commit, candidate: approval.repair.sha }, { assertConfig: verify, preapprovedPatch: true });
       return { status: publication.status, publication, pilot: readPilotOutcome(plans.pilot.stateDir, target, repo.sonarProject), scan };

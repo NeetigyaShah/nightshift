@@ -4,6 +4,7 @@ import { mkdir, open, readFile, rename, realpath, lstat, unlink } from 'node:fs/
 import { resolve, relative, isAbsolute, join } from 'node:path';
 import type { Config, RepoConfig, Signal, Assessment, Repair, Verification, PublishResult } from './types.ts';
 import { decideSonarRemediation, type EvidencePacket, type TrustedScope } from './sonar-remediation-evidence.ts';
+import { step, type StepName } from './workflow-log.ts';
 
 type Receipt = { scope: string; effects: Record<string, { state: 'pending' | 'done'; value?: unknown }> };
 const sha = /^[0-9a-f]{40}$/;
@@ -65,11 +66,11 @@ export function publisherCapabilities(): PublisherCapabilities {
 
 export async function publish(config: Config, repo: RepoConfig, signal: Signal, assessment: Assessment, caseId: string, assertOwned: () => void, repair?: Repair, verification?: Verification, capabilities = publisherCapabilities(), beforeWrite?: () => Promise<void>): Promise<PublishResult> {
   const blocked = (reason: string): PublishResult => ({ status: 'blocked', reason });
-  if (config.pilot) return { status: 'recorded', reason: 'Pilot is NO PUBLISH; no remote effects' };
+  if (config.pilot) { step('publisher-gates', 'skipped', signal.issue); return { status: 'recorded', reason: 'Pilot is NO PUBLISH; no remote effects' }; }
   const { command, env, syncDirectory } = capabilities;
-  if (config.publish !== true) return { status: 'recorded', reason: `Publication disabled; ${assessment.disposition} recorded without writes` };
-  if (!config.repos.includes(repo) || signal.repo !== repo.slug || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.slug) || !caseId || caseId.length > 512) return blocked('Repository or case is outside trusted configuration');
-  if (assessment.disposition === 'report-only') return { status: 'recorded', reason: 'Report-only assessment; no remote effects' };
+  if (config.publish !== true) { step('publisher-gates', 'skipped', signal.issue); return { status: 'recorded', reason: `Publication disabled; ${assessment.disposition} recorded without writes` }; }
+  if (!config.repos.includes(repo) || signal.repo !== repo.slug || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.slug) || !caseId || caseId.length > 512) { step('publisher-gates', 'blocked', signal.issue); return blocked('Repository or case is outside trusted configuration'); }
+  if (assessment.disposition === 'report-only') { step('publisher-gates', 'skipped', signal.issue); return { status: 'recorded', reason: 'Report-only assessment; no remote effects' }; }
   let lock: Awaited<ReturnType<typeof open>> | undefined;
   let mutexKey: string | undefined;
   try {
@@ -118,6 +119,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       requireThat(!/(?:^|[\\/])(?:node|nodejs|npm|npx|python[\d.]*|ruby|bash|sh|cmd|powershell|pwsh)(?:\.exe)?$/i.test(executable), 'General interpreter scanner rejected');
       requireThat(!config.scan.args.some(a => /sonar\.(?:token|login|password|scanner\.metadataFilePath|projectBaseDir|host\.url|projectKey|branch\.name|scm\.revision|working\.directory)\s*=/i.test(a)), 'Scanner identity overrides rejected');
     }
+    step('publisher-gates', 'confirmed', signal.issue);
     requireThat(env.GH_TOKEN && !/[\r\n]/.test(env.GH_TOKEN), 'Explicit GitHub token required');
     const root = await realpath(repo.path);
     const stateRoot = resolve(config.stateDir);
@@ -190,20 +192,24 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       throw new Error('Remote reconciliation listing incomplete');
     };
     const marker = `<!-- nightcrew:${digest(scope)} -->`;
-    const effect = async (key: string, reconcile: () => Promise<unknown | undefined>, mutate: () => Promise<unknown>) => {
+    // A found remote effect is reconciled, never re-dispatched; the label names the effect kind only.
+    const effect = async (label: StepName, key: string, reconcile: () => Promise<unknown | undefined>, mutate: () => Promise<unknown>) => {
       const found = await reconcile();
-      if (found !== undefined) { receipt.effects[key] = { state: 'done', value: found }; await save(); return found; }
+      if (found !== undefined) { receipt.effects[key] = { state: 'done', value: found }; await save(); step(label, 'confirmed', signal.issue); return found; }
       requireThat(!receipt.effects[key], 'Ambiguous prior effect; unsafe retry blocked');
       // Check before recording intent too: a known authorization veto should not
       // reserve a remote effect that hasn't yet been dispatched.
       if (beforeWrite) await beforeWrite();
       receipt.effects[key] = { state: 'pending' }; await save();
-      assertOwned(); const value = await mutate();
-      receipt.effects[key] = { state: 'done', value }; await save(); return value;
+      assertOwned();
+      step(label, 'started', signal.issue);
+      let value: unknown;
+      try { value = await mutate(); } catch (error) { step(label, 'failed', signal.issue); throw error; }
+      receipt.effects[key] = { state: 'done', value }; await save(); step(label, 'completed', signal.issue); return value;
     };
     const botComment = async (issue: number, body: string, key: string) => {
       const tag = `${marker}\n<!-- effect:${digest(key)} -->`;
-      return effect(key, async () => {
+      return effect('publisher-comment', key, async () => {
         const matches = (await pages(`${prefix}/issues/${issue}/comments`)).filter(c => typeof c.body === 'string' && c.body.includes(tag));
         requireThat(matches.length <= 1 && matches.every(c => c.user?.id === principal.id && c.user?.login === principal.login), 'Comment receipt identity mismatch or ambiguity');
         return matches[0];
@@ -227,11 +233,11 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       await api(`${prefix}/issues/${canonical}`);
       await botComment(issue, `Duplicate of #${canonical}\n\n${safeText(assessment.reason).replace(/(^|\n)Duplicate of #/g, '$1Reason: Duplicate of #')}`, `duplicate:${issue}:${canonical}`);
       const labels = await pages(`${prefix}/labels`);
-      if (labels.some(l => l.name === 'duplicate')) await effect(`label:${issue}`, async () => (await api(`${prefix}/issues/${issue}`)).labels.some((l: any) => l.name === 'duplicate') ? true : undefined, () => api(`${prefix}/issues/${issue}/labels`, 'POST', { 'labels[]': 'duplicate' }));
+      if (labels.some(l => l.name === 'duplicate')) await effect('publisher-label', `label:${issue}`, async () => (await api(`${prefix}/issues/${issue}`)).labels.some((l: any) => l.name === 'duplicate') ? true : undefined, () => api(`${prefix}/issues/${issue}/labels`, 'POST', { 'labels[]': 'duplicate' }));
       if (repo.closeDuplicates) {
         const events = await pages(`${prefix}/issues/${issue}/events`);
         const reopenedByHuman = events.some(e => e.event === 'reopened' && (e.actor?.id !== principal.id || e.actor?.type !== 'Bot'));
-        if (!reopenedByHuman) await effect(`close:${issue}`, async () => (await api(`${prefix}/issues/${issue}`)).state === 'closed' ? true : undefined, async () => {
+        if (!reopenedByHuman) await effect('publisher-close', `close:${issue}`, async () => (await api(`${prefix}/issues/${issue}`)).state === 'closed' ? true : undefined, async () => {
           const latest = await pages(`${prefix}/issues/${issue}/events`);
           requireThat(!latest.some(e => e.event === 'reopened' && (e.actor?.id !== principal.id || e.actor?.type !== 'Bot')), 'Human reopen prevents closure');
           return api(`${prefix}/issues/${issue}`, 'PATCH', { state: 'closed', state_reason: 'not_planned' });
@@ -278,6 +284,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       return names;
     };
     await checkCandidate();
+    step('publisher-candidate', 'confirmed', signal.issue);
     const branchKey = `branch:${branch}:${repair.sha}`;
     const existingHead = await remoteRef(branch);
     requireThat(!existingHead || (existingHead === repair.sha && receipt.effects[branchKey]), 'Existing branch is not this recorded bot candidate');
@@ -315,7 +322,8 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     }
     const scanKey = `scan:${repair.sha}:${repair.base}:${branch}`;
     let scan = receipt.effects[scanKey];
-    if (!scan) {
+    if (scan) step('publisher-scan', 'resumed', signal.issue);
+    else {
       requireThat(isAbsolute(config.scan.file), 'Scanner executable must be an absolute trusted operator path');
       const scannerExecutable = executable!;
       requireThat(!inside(worktree, scannerExecutable) && !inside(root, scannerExecutable), 'Candidate-owned scanner executable rejected');
@@ -330,7 +338,10 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       await checkCandidate();
       if (beforeWrite) await beforeWrite();
       assertOwned();
-      await command(scannerExecutable, [...config.scan.args, `-Dsonar.scanner.metadataFilePath=${taskFile}`, `-Dsonar.host.url=${sonar.toString().replace(/\/$/, '')}`, `-Dsonar.projectKey=${repo.sonarProject}`, `-Dsonar.branch.name=${branch}`, `-Dsonar.scm.revision=${repair.sha}`, '-Dsonar.working.directory=.scannerwork'], worktree, { ...gitEnv, SONAR_TOKEN: sonarToken }, config.scan.timeoutMs ?? 300_000);
+      step('publisher-scan', 'started', signal.issue);
+      try { await command(scannerExecutable, [...config.scan.args, `-Dsonar.scanner.metadataFilePath=${taskFile}`, `-Dsonar.host.url=${sonar.toString().replace(/\/$/, '')}`, `-Dsonar.projectKey=${repo.sonarProject}`, `-Dsonar.branch.name=${branch}`, `-Dsonar.scm.revision=${repair.sha}`, '-Dsonar.working.directory=.scannerwork'], worktree, { ...gitEnv, SONAR_TOKEN: sonarToken }, config.scan.timeoutMs ?? 300_000); }
+      catch (error) { step('publisher-scan', 'failed', signal.issue); throw error; }
+      step('publisher-scan', 'completed', signal.issue);
       scan = receipt.effects[scanKey];
     }
     if (!scan.value) {
@@ -347,7 +358,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     requireThat(/^[\w-]+$/.test(taskId), 'Invalid persisted scan task');
     const task = (await sonarGet(sonarEndpoint('api/ce/task', { id: taskId }))).task;
     requireThat(task?.id === taskId && task.componentKey === repo.sonarProject, 'Sonar task project mismatch');
-    if (task.status === 'PENDING' || task.status === 'IN_PROGRESS') return { status: 'waiting', reason: 'Exact scanner task pending; no PR created' };
+    if (task.status === 'PENDING' || task.status === 'IN_PROGRESS') { step('publisher-scan', 'waiting', signal.issue); return { status: 'waiting', reason: 'Exact scanner task pending; no PR created' }; }
     requireThat(task.status === 'SUCCESS' && typeof task.analysisId === 'string' && /^[\w-]+$/.test(task.analysisId), 'Sonar task failed or analysis missing');
     const analysisId: string = task.analysisId;
     const analysisRows = await sonarGet(sonarEndpoint('api/project_analyses/search', { project: repo.sonarProject, branch, ps: '100' }));
@@ -359,6 +370,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     const analysisUrl = sonarEndpoint('api/qualitygates/project_status', { analysisId });
     const gate = await sonarGet(analysisUrl);
     requireThat(gate.projectStatus?.status === 'OK' && Array.isArray(gate.projectStatus.conditions) && gate.projectStatus.conditions.length > 0 && gate.projectStatus.conditions.every((c: any) => c.status === 'OK' || c.status === 'NOT_COMPUTED'), 'Sonar quality gate missing or failed');
+    step('publisher-quality-gate', 'confirmed', signal.issue);
     if (sonarRepair && scanAnchor) {
       const { read, findingKey, findingVersion } = sonarRepair;
       const anchor = Object.freeze({ ...scanAnchor, taskId, analysisId });
@@ -374,6 +386,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       // The validator matched this current row to the selected baseline row.
       requireThat(evidence.current.finding?.key === findingKey && evidence.current.finding.version === findingVersion, 'Sonar remediation finding version does not match the pinned signal');
       scan.value = { taskId, remediation: { analysisId, findingKey, findingVersion, refs: decision.refs } };
+      step('publisher-remediation', 'confirmed', signal.issue);
     }
     scan.state = 'done'; await save();
     // Scanner metadata is normally ignored. Any tracked or untracked candidate changes
@@ -381,7 +394,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     const verifiedPaths = await checkCandidate();
     const token = ghEnv.GH_TOKEN!;
     requireThat(token.length > 0 && !/[\r\n]/.test(token), 'Scoped GitHub credential unavailable');
-    await effect(branchKey, async () => {
+    await effect('publisher-branch', branchKey, async () => {
       const head = await remoteRef(branch);
       requireThat(!head || head === repair.sha, 'Bot branch changed');
       return head === repair.sha ? head : undefined;
@@ -405,7 +418,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       requireThat(p.user?.id === principal.id && p.body?.includes(marker) && p.base?.ref === baseBranch && p.head?.sha === repair.sha && p.state === 'open' && !p.draft, 'Existing PR is not the authenticated case candidate');
       return p;
     };
-    const pr = await effect(prKey, findPR, async () => {
+    const pr = await effect('publisher-pull-request', prKey, findPR, async () => {
       const changedPaths = await checkCandidate(); requireThat(await remoteRef(branch) === repair.sha, 'Candidate branch changed before PR creation');
       requireThat(JSON.stringify(changedPaths) === JSON.stringify(verifiedPaths), 'Candidate paths changed after analysis');
       const text = (value: string, limit?: number) => publicationText(value, [token, sonarToken, env.SONAR_TOKEN], limit);
@@ -425,6 +438,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
   } catch (error) {
     // Only our fixed messages may escape; process/API bodies are never surfaced.
     const known = error instanceof PublicationFault;
+    step('publisher-gates', 'blocked', signal.issue);
     return blocked(known ? safeText(error.message) : 'Publication capability or durable reconciliation unavailable; no unsafe retry');
   } finally {
     if (lock) {

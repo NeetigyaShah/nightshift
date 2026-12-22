@@ -40,6 +40,7 @@ import { decideSonarRemediation, type EvidencePacket, type Finding, type Remedia
   type SonarInventoryPage, type TrustedScope } from './sonar-remediation-evidence.ts';
 import { checkStateFile, trustedStateDirectory } from './state-path.ts';
 import type { Config } from './types.ts';
+import { step } from './workflow-log.ts';
 
 type Remediation = NonNullable<PublisherCapabilities['remediation']>;
 type Anchor = Parameters<Remediation>[0];
@@ -73,6 +74,20 @@ const shortcutKeys = ['suppression', 'scopeChanges', 'policyChanges', 'findingSt
 class Refusal extends Error {}
 const refuse = (reason: string): never => { throw new Refusal(reason); };
 const need = (ok: unknown, reason: string): void => { if (!ok) refuse(reason); };
+
+type RemediationStep = 'sonar-remediation-scan-approval' | 'sonar-remediation-preflight' | 'sonar-remediation-analysis-pin' |
+  'sonar-remediation-policy-read' | 'sonar-remediation-task-check' | 'sonar-remediation-gate-read' |
+  'sonar-remediation-baseline-coverage' | 'sonar-remediation-candidate-coverage' |
+  'sonar-remediation-baseline-page' | 'sonar-remediation-candidate-page' | 'sonar-remediation-finding-selection' |
+  'sonar-remediation-exact-finding-check' | 'sonar-remediation-snapshot-recheck';
+/** One recorded step around an executed phase: a refusal blocks, anything else fails. */
+async function traced<T>(name: RemediationStep, run: () => Promise<T> | T): Promise<T> {
+  step(name, 'started');
+  try { const v = await run(); step(name, 'completed'); return v; } catch (error) {
+    step(name, error instanceof Refusal ? 'blocked' : 'failed');
+    throw error;
+  }
+}
 
 // ---- operator policy -------------------------------------------------------------
 
@@ -256,7 +271,7 @@ function normalizeStatus(row: Fields): Finding['status'] {
 
 type BranchReader = { page: (index: number, exact?: string) => Promise<SonarInventoryPage>; all: () => Promise<SonarInventoryPage[]> };
 /** Reads a branch's findings. Context digests use the same five-line window and version fingerprint as intake. */
-function branchReader(api: Api, id: Identity, analysisId: string): BranchReader {
+function branchReader(api: Api, id: Identity, analysisId: string, pageStep: Extract<RemediationStep, `${string}-page`>): BranchReader {
   const sources = new Map<string, string[]>();
   const anchor = { repository: id.repository, instance: id.instance, project: id.project, branch: id.branch, sha: id.sha, analysisId };
   async function context(component: string, file: string, line: number): Promise<string> {
@@ -320,8 +335,8 @@ function branchReader(api: Api, id: Identity, analysisId: string): BranchReader 
     return { analysisId, index, pageSize: size, total: doc.paging.total, findings };
   }
   return { page, async all(): Promise<SonarInventoryPage[]> {
-    const pages = [await page(1)];
-    for (let index = 2; index <= Math.ceil(pages[0]!.total / issuePageSize); index++) pages.push(await page(index));
+    const pages = [await traced(pageStep, () => page(1))];
+    for (let index = 2; index <= Math.ceil(pages[0]!.total / issuePageSize); index++) pages.push(await traced(pageStep, () => page(index)));
     return pages;
   } };
 }
@@ -422,11 +437,15 @@ function matchPolicy(config: Config, anchor: ScanAnchor, now: number, inspectedP
 // The scanner uploads code. Check the protected patch before submission, and
 // independently re-read the policy with the resulting analysis before publication.
 export function approvedScan(config: Config, anchor: ScanAnchor, inspectedPatch: string, rule: string): boolean {
-  if (!sha256(inspectedPatch)) return false;
+  step('sonar-remediation-scan-approval', 'started');
+  if (!sha256(inspectedPatch)) { step('sonar-remediation-scan-approval', 'blocked'); return false; }
   try {
     const { scope, diff } = matchPolicy(config, anchor, Date.now(), inspectedPatch);
-    return scope.rule === rule && shortcutKeys.every(key => diff[key] === 'absent');
+    const approved = scope.rule === rule && shortcutKeys.every(key => diff[key] === 'absent');
+    step('sonar-remediation-scan-approval', approved ? 'completed' : 'blocked');
+    return approved;
   } catch (error) {
+    step('sonar-remediation-scan-approval', error instanceof Refusal ? 'blocked' : 'failed');
     if (error instanceof Refusal) return false;
     throw error;
   }
@@ -434,9 +453,11 @@ export function approvedScan(config: Config, anchor: ScanAnchor, inspectedPatch:
 
 export async function collectSonarRemediation(config: Config, anchor: Anchor, ports: SonarRemediationPorts = {}): Promise<SonarRemediationRead> {
   try {
-    need(token(anchor.taskId) && token(anchor.analysisId), 'anchor-invalid');
-    const now = (ports.now ?? Date.now)();
-    const { base, instance, scope: row, diff } = matchPolicy(config, anchor, now, ports.inspectedPatch);
+    const { base, instance, scope: row, diff } = await traced('sonar-remediation-preflight', () => {
+      need(token(anchor.taskId) && token(anchor.analysisId), 'anchor-invalid');
+      const now = (ports.now ?? Date.now)();
+      return matchPolicy(config, anchor, now, ports.inspectedPatch);
+    });
     const scope: TrustedScope = { repository: row.repository, instance, project: row.project, rule: row.rule, findingKey: row.findingKey,
       contextScheme: row.contextScheme, baseline: { branch: row.baseBranch, sha: row.base },
       candidate: { branch: anchor.branch, sha: anchor.candidate }, policy: row.policy, files: row.files };
@@ -451,20 +472,25 @@ export async function collectSonarRemediation(config: Config, anchor: Anchor, po
       need(a.revision === scope.candidate.sha && a.key === anchor.analysisId && b.key !== a.key, 'candidate-stale');
       return { before: b.key, after: a.key };
     };
-    const first = await pins();
-    const livePolicy = await readLivePolicy(api, scope.project, scope.rule);
+    const first = await traced('sonar-remediation-analysis-pin', pins);
+    const livePolicy = await traced('sonar-remediation-policy-read', () => readLivePolicy(api, scope.project, scope.rule));
 
-    const task = (await api('ce/task', { id: anchor.taskId })) as unknown;
-    const t = object(task) && object(task.task) ? task.task : invalid() as never;
-    need(t.id === anchor.taskId && t.componentKey === scope.project && t.branch === scope.candidate.branch &&
-      t.analysisId === anchor.analysisId, 'task-mismatch');
-    need(t.status === 'SUCCESS', 'task-not-completed');
-    const baseTaskId = await baselineTask(api, beforeId, first.before);
+    const baseTaskId = await traced('sonar-remediation-task-check', async () => {
+      const task = (await api('ce/task', { id: anchor.taskId })) as unknown;
+      const t = object(task) && object(task.task) ? task.task : invalid() as never;
+      need(t.id === anchor.taskId && t.componentKey === scope.project && t.branch === scope.candidate.branch &&
+        t.analysisId === anchor.analysisId, 'task-mismatch');
+      need(t.status === 'SUCCESS', 'task-not-completed');
+      return baselineTask(api, beforeId, first.before);
+    });
 
-    const gateBefore = await readGate(api, first.before), gateAfter = await readGate(api, first.after);
-    const side = async (identity: Identity, analysisId: string, taskId: string, gate: GateRead): Promise<{ scan: Scan; reader: BranchReader }> => {
-      const files = await listFiles(api, identity.project, identity.branch);
-      const reader = branchReader(api, identity, analysisId);
+    const [gateBefore, gateAfter] = await traced('sonar-remediation-gate-read', async () =>
+      [await readGate(api, first.before), await readGate(api, first.after)] as const);
+    const side = async (identity: Identity, analysisId: string, taskId: string, gate: GateRead,
+      steps: { coverage: 'sonar-remediation-baseline-coverage' | 'sonar-remediation-candidate-coverage';
+        page: 'sonar-remediation-baseline-page' | 'sonar-remediation-candidate-page' }): Promise<{ scan: Scan; reader: BranchReader }> => {
+      const files = await traced(steps.coverage, () => listFiles(api, identity.project, identity.branch));
+      const reader = branchReader(api, identity, analysisId, steps.page);
       const pages = await reader.all();
       const policy: Policy = { gate: gate.digest, profile: livePolicy.profile, rules: livePolicy.rules, coverage: livePolicy.coverage };
       const ref = `sha256:${digest(['sonar-remediation-scan-v1', identity, analysisId, taskId, policy, livePolicy.ruleActive, sonarContextScheme, files,
@@ -472,21 +498,28 @@ export async function collectSonarRemediation(config: Config, anchor: Anchor, po
       return { reader, scan: { ...identity, id: analysisId, taskId, ref, policy, ruleActive: livePolicy.ruleActive, snapshot: 'full-branch',
         findingsScope: 'all-statuses', contextScheme: sonarContextScheme, covered: files, pages } };
     };
-    const before = await side(beforeId, first.before, baseTaskId, gateBefore);
-    const after = await side(afterId, first.after, anchor.taskId, gateAfter);
+    const before = await side(beforeId, first.before, baseTaskId, gateBefore,
+      { coverage: 'sonar-remediation-baseline-coverage', page: 'sonar-remediation-baseline-page' });
+    const after = await side(afterId, first.after, anchor.taskId, gateAfter,
+      { coverage: 'sonar-remediation-candidate-coverage', page: 'sonar-remediation-candidate-page' });
 
-    const selected = before.scan.pages.flatMap(p => p.findings).find(f => f.key === scope.findingKey);
-    need(selected, 'finding-missing');
-    need(selected!.version === anchor.findingVersion && selected!.rule === scope.rule && eligibleImpacts.includes(selected!.impact) &&
-      !/security/i.test(scope.rule.split(':')[0]!), 'finding-pin-mismatch');
-    const current = (await before.reader.page(1, scope.findingKey)).findings[0] ?? null;
+    await traced('sonar-remediation-finding-selection', () => {
+      const selected = before.scan.pages.flatMap(p => p.findings).find(f => f.key === scope.findingKey);
+      need(selected, 'finding-missing');
+      need(selected!.version === anchor.findingVersion && selected!.rule === scope.rule && eligibleImpacts.includes(selected!.impact) &&
+        !/security/i.test(scope.rule.split(':')[0]!), 'finding-pin-mismatch');
+    });
+    const current = await traced('sonar-remediation-exact-finding-check',
+      async () => (await before.reader.page(1, scope.findingKey)).findings[0] ?? null);
 
     // Nothing may have moved while the pages were read.
-    const second = await pins();
-    need(second.before === first.before && second.after === first.after, 'snapshot-changed');
-    const again = await readLivePolicy(api, scope.project, scope.rule);
-    need(again.profile === livePolicy.profile && again.rules === livePolicy.rules && again.coverage === livePolicy.coverage &&
-      again.ruleActive === livePolicy.ruleActive, 'policy-changed-during-read');
+    await traced('sonar-remediation-snapshot-recheck', async () => {
+      const second = await pins();
+      need(second.before === first.before && second.after === first.after, 'snapshot-changed');
+      const again = await readLivePolicy(api, scope.project, scope.rule);
+      need(again.profile === livePolicy.profile && again.rules === livePolicy.rules && again.coverage === livePolicy.coverage &&
+        again.ruleActive === livePolicy.ruleActive, 'policy-changed-during-read');
+    });
 
     const diffRef = `sha256:${digest(['sonar-remediation-diff-v1', diff])}`;
     const evidence: EvidencePacket = {
@@ -500,7 +533,11 @@ export async function collectSonarRemediation(config: Config, anchor: Anchor, po
         findingStatusChanges: diff.findingStatusChanges, weakenedTests: diff.weakenedTests },
     };
     const decision = decideSonarRemediation(scope, evidence);
-    if (decision.outcome !== 'verified' || decision.reason !== 'finding-disappeared') return { status: 'refused', reason: `decision-${decision.reason}` };
+    if (decision.outcome !== 'verified' || decision.reason !== 'finding-disappeared') {
+      step('sonar-remediation-decision', 'blocked');
+      return { status: 'refused', reason: `decision-${decision.reason}` };
+    }
+    step('sonar-remediation-decision', 'completed');
     return { status: 'ready', scope, evidence, decision };
   } catch (error) {
     if (error instanceof Refusal) return { status: 'refused', reason: error.message };

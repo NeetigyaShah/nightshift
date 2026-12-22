@@ -10,6 +10,8 @@ import { run } from './crew.ts';
 import { readCaseHistory } from './case-history.ts';
 import { runSerialCase } from './serial-case.ts';
 import { fleetCommand } from './fleet-runtime.ts';
+import { auditedShift, exportEvidence, shiftMs, type Audit } from './fleet-evidence.ts';
+import { loggedCommand } from './workflow-log.ts';
 import { hashTriage, validateTriageConfig } from './issue-triage-config.ts';
 import { TriageFault } from './issue-triage-http.ts';
 import { triageReport, type TriagePorts } from './issue-triage-runtime.ts';
@@ -116,13 +118,21 @@ async function pilotPublish(flags: string[], fixture?: PilotPublicationFixture) 
         throw new Error('Publication configuration changed');
       }
     };
-    return await publishPilot(pilot.config, publisher.config, { base: values.get('base')!, candidate: values.get('candidate')! }, { assertConfig, fixture });
+    return await loggedCommand(pilot.config.stateDir, 'pilot-publish', () =>
+      publishPilot(pilot.config, publisher.config, { base: values.get('base')!, candidate: values.get('candidate')! }, { assertConfig, fixture }),
+    pilot.config.pilot?.issue);
   } catch { return { status: 'blocked', reason: 'invalid-scope-or-pins' } as const; }
 }
 
 export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; sonarIntakePorts?: SonarIntakePorts; pilotPublicationFixture?: PilotPublicationFixture; print?: (line: string) => void } = {}): Promise<void> {
   const print = options.print ?? console.log;
   const [action, ...flags] = args;
+  if (action === 'fleet-export') {
+    if (flags.length !== 2 || flags[0] !== '--run') throw new Error('Usage: fleet-export --run RUN_UUID');
+    const store = new Store(operatorStateDirectory('fleet-control'));
+    try { print(exportEvidence(store, flags[1]!)); } finally { store.close(); }
+    return;
+  }
   if (action === 'fleet-shift' || action === 'fleet-report') {
     if (flags.length) throw new Error(`Usage: ${action} (no path arguments)`);
     const report = await fleetCommand(action === 'fleet-report', loadConfig, event => print(redact(event)));
@@ -172,18 +182,33 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
         if (path !== pin.path || pin.digest !== hashTriage(await readFile(path, 'utf8'))) throw new TriageFault('operator-config-changed');
       }
     };
-    const end = performance.now() + (unattended ? 6 * 60 * 60_000 : 0);
-    do {
-      const result = await runSerialCase({ triage, pilot, sonar, publisher }, assertConfig);
-      print(redact({ time: new Date().toISOString(), event: 'case.tick', ...result }));
-      const remaining = end - performance.now();
-      if (!unattended || remaining <= 0) break;
-      await delay(Math.min(60_000, remaining));
-    } while (performance.now() < end);
+    const target = pilot.pilot;
+    if (!target || !triage.triage) throw new Error('Serial case requires a pinned issue');
+    const entry = { issue: target.issue, base: triage.triage.commit };
+    const execute = async (audit?: Audit) => {
+      const end = performance.now() + (audit ? shiftMs : 0);
+      do {
+        const result = await runSerialCase({ triage, pilot, sonar, publisher,
+          record: stage => audit?.record(entry, stage) }, assertConfig);
+        const publication = result.publication;
+        if (publication?.status === 'published') audit?.record(entry, 'published', { number: publication.pullRequest, head: publication.candidate });
+        else if (result.status === 'no-repair' || result.status === 'held' || result.status === 'waiting') audit?.record(entry, result.status);
+        print(redact({ time: new Date().toISOString(), event: 'case.tick', ...result }));
+        const remaining = end - performance.now();
+        if (!audit || remaining <= 0) break;
+        await delay(Math.ceil(Math.min(60_000, remaining)));
+      } while (performance.now() < end);
+    };
+    if (!unattended) return loggedCommand(pilot.stateDir, action, () => execute(), target.issue);
+    const control = new Store(operatorStateDirectory('fleet-control'));
+    try {
+      // Legacy case-shift may triage other issues; associate their steps with their actual subjects.
+      await auditedShift(control, target.repo, audit => audit.trace(entry, () => execute(audit), true));
+    } finally { control.close(); }
     return;
   }
   if (action === 'pilot-publish') {
-    print(redact({ event: 'pilot.publication-handoff', ...await pilotPublish(flags, options.pilotPublicationFixture) }));
+    print(redact({ time: new Date().toISOString(), event: 'pilot.publication-handoff', ...await pilotPublish(flags, options.pilotPublicationFixture) }));
     return;
   }
   if (action === 'pilot-handoff') {
@@ -202,9 +227,10 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     const config = await loadConfig(values.config!);
     const { base, scenario, baseline, handoff, candidate } = values;
     if (kind === 'record' && process.stdin.isTTY) throw new Error('Supply the reviewed Tirion result-json on standard input');
-    const status = await applyManualHandoff(config, kind === 'approve' ? { kind, base, scenario, baseline } :
-      kind === 'record' ? { kind, base, handoff, candidate, result: process.stdin } : { kind: 'withdraw', handoff });
-    print(redact({ event: 'pilot.manual-handoff', ...status }));
+    const status = await loggedCommand(config.stateDir, action, () => applyManualHandoff(config,
+      kind === 'approve' ? { kind, base, scenario, baseline } :
+        kind === 'record' ? { kind, base, handoff, candidate, result: process.stdin } : { kind: 'withdraw', handoff }), config.pilot?.issue);
+    print(redact({ time: new Date().toISOString(), event: 'pilot.manual-handoff', ...status }));
     return;
   }
   if (action === 'local-triage') {
@@ -216,8 +242,8 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     const session = localTriageSession(values['state-dir']);
     const stateDir = operatorLocalTriageDirectory();
     if (within(checkout, stateDir) || within(stateDir, checkout)) throw new Error('Local triage state must be outside the NightCrew checkout');
-    const { note, ...status } = await localTriage({ snapshot: resolve(values.snapshot), stateDir, session, checkout,
-      docs: values.doc ?? [], pause: values['pause-after-detective'] === true });
+    const { note, ...status } = await loggedCommand(stateDir, action, () => localTriage({
+      snapshot: resolve(values.snapshot!), stateDir, session, checkout, docs: values.doc ?? [], pause: values['pause-after-detective'] === true }));
     print(redact({ time: new Date().toISOString(), event: 'local-triage.result', ...status }));
     if (note) print(JSON.parse(redact(note)));
     return;
@@ -250,7 +276,8 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
       } catch { /* An unreadable or replaced config revokes dispatch. */ }
       throw new TriageFault('operator-config-changed');
     } : undefined;
-    await run(config, { once, triagePorts: { ...options.triagePorts, assertPolicy }, sonarIntakePorts: options.sonarIntakePorts });
+    await loggedCommand(config.stateDir, action, () => run(config, {
+      once, triagePorts: { ...options.triagePorts, assertPolicy }, sonarIntakePorts: options.sonarIntakePorts }), config.pilot?.issue);
     return;
   }
   const time = new Date().toISOString();

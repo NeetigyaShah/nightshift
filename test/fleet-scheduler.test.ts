@@ -94,6 +94,27 @@ test('open, conflicting and mergeable PRs survive coordinator restarts; only mer
   } finally { restart.close(); }
 });
 
+test('a merged cause shares only the prior PR reference; a moved base requires independent reapproval', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 });
+  const { store, ports, config } = fixture(t, 2);
+  const first = item(1), other = { ...item(2), cause: first.cause };
+  const run = (cases: FleetCase[]) => scheduleFleet(store, { ...config, cases }, ports, { once: true, budget: () => 2 });
+  const seen: unknown[] = [];
+  ports.tick = async (entry, _guard, _bind, history) => {
+    if (entry.issue === 1) return { status: 'published', pull: { number: 99, head: 'c'.repeat(40) } };
+    seen.push(history);
+    return { status: entry.base === first.base ? 'stale-base' : 'waiting' };
+  };
+  ports.inspect = async () => 'merged';
+  assert.equal((await run([first, other])).cases.length, 1);
+  t.mock.timers.tick(61000);
+  assert.equal((await run([first, other])).cases.find(s => s.issue === 2)?.status, 'stale-base');
+  const revised = { ...other, key: 'again', base: 'd'.repeat(40) };
+  assert.equal((await run([revised])).active, 1);
+  const reference = [{ issue: 1, number: 99, status: 'merged' }];
+  assert.deepEqual(seen, [reference, reference]);
+});
+
 test('overlapping coordinators, changed scope and missing active records cannot displace a reservation', async t => {
   const { config, store, once, ports } = fixture(t, 1);
   const lock = store.claim('fleet-coordinator', 'other', 120000)!;

@@ -2,18 +2,22 @@ import { availableParallelism, freemem } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { hashTriage } from './issue-triage-config.ts';
 import type { FleetCase, FleetConfig } from './fleet-config.ts';
+import { shiftMs, type RecordWork } from './fleet-evidence.ts';
+import type { PrState } from './fleet-github.ts';
 import { pilotCaseId, type Store } from './store.ts';
 
 export type Pull = { number: number; head: string };
-export type Review = 'pending' | 'conflict' | 'mergeable' | 'merged' | 'closed';
+type Review = PrState;
 export type Tick = { status: 'waiting' | 'held' | 'no-repair' | 'stale-base' | 'rejected' } |
   { status: 'published'; pull: Pull };
 type Status = Review | Tick['status'] | 'reserved' | 'retry';
 type Slot = { key: string; pin: string; status: Status; due: number; failures: number; fingerprint?: string; pull?: Pull;
-  issue: number; base: string; caseId: string; updated: string };
+  issue: number; base: string; caseId: string; updated: string; causeKey: string };
+export type RelatedPull = { issue: number; number: number; status: 'merged' | 'closed' };
 export type FleetPorts = {
   assertConfig(): Promise<void>;
-  tick(entry: FleetCase, guard: () => Promise<void>, bind: (fingerprint: string) => void): Promise<Tick>;
+  record?: RecordWork;
+  tick(entry: FleetCase, guard: () => Promise<void>, bind: (fingerprint: string) => void, history?: RelatedPull[]): Promise<Tick>;
   inspect(entry: FleetCase, pull: Pull): Promise<Review>;
   emit(event: Record<string, unknown>): void;
 };
@@ -55,7 +59,7 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
   const running = new Map<string, Promise<void>>();
   let stopped = false;
   const heartbeat = setInterval(() => { try { lease.renew(); } catch { stopped = true; } }, ttl / 3);
-  const deadline = performance.now() + 6 * 60 * 60_000;
+  const deadline = performance.now() + shiftMs;
   const guard = async () => {
     await ports.assertConfig();
     lease.assert();
@@ -68,10 +72,18 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
     const pins = new Map(config.cases.map(entry => [entry.key, hashTriage([config.repo, config.branch, entry])]));
     const active = new Map<string, Slot>();
     const known = new Set<string>();
+    const history = new Map<string, RelatedPull[]>();
+    function remember(slot: Slot) {
+      if (!slot.pull || (slot.status !== 'merged' && slot.status !== 'closed')) return;
+      const prior = history.get(slot.causeKey) ?? [];
+      prior.push({ issue: slot.issue, number: slot.pull.number, status: slot.status });
+      if (prior.length > 10) prior.shift();
+      history.set(slot.causeKey, prior);
+    }
     for (const slot of snapshot(store)) {
       if (pins.has(slot.key) && pins.get(slot.key) !== slot.pin) throw new Error('Fleet key reused for changed scope');
       known.add(slot.key);
-      if (finished(slot.status)) continue;
+      if (finished(slot.status)) { remember(slot); continue; }
       if (!entries.has(slot.key)) throw new Error('Active case omitted from fleet manifest');
       active.set(slot.key, slot);
     }
@@ -92,6 +104,7 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
     const event = (slot: Slot, elapsedMs: number) => {
       const detail = { key: slot.key, caseId: slot.caseId, base: slot.base, issue: slot.issue, status: slot.status, pull: slot.pull,
         elapsedMs, active: active.size, attemptsSinceSuccess: slot.failures };
+      ports.record?.(slot, slot.status, slot.pull);
       store.log('fleet.case', detail, slot.key);
       ports.emit({ time: new Date().toISOString(), event: 'fleet.case', ...detail });
     };
@@ -111,7 +124,8 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
           continue;
         }
         const slot: Slot = { key: entry.key, pin: pins.get(entry.key)!, status: 'reserved', due: now, failures: 0,
-          issue: entry.issue, base: entry.base, caseId: pilotCaseId(config.repo, entry.issue), updated: new Date(now).toISOString() };
+          issue: entry.issue, base: entry.base, caseId: pilotCaseId(config.repo, entry.issue), updated: new Date(now).toISOString(),
+          causeKey: hashTriage([config.repo.toLowerCase(), entry.cause]) };
         persist(slot);
         active.set(entry.key, slot);
         event(slot, 0);
@@ -128,7 +142,7 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
         await guard();
         if (slot.pull) slot.status = await ports.inspect(entry, slot.pull);
         else {
-          const result = await ports.tick(entry, guard, bind);
+          const result = await ports.tick(entry, guard, bind, history.get(slot.causeKey));
           if (result.status === 'published') slot.pull = result.pull;
           slot.status = result.status;
         }
@@ -142,6 +156,7 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
       persist(slot);
       if (finished(slot.status)) {
         active.delete(slot.key);
+        remember(slot);
         const waiting = deferred.get(slot.key);
         if (waiting) { queue.push(...waiting.reverse()); deferred.delete(slot.key); }
       }
