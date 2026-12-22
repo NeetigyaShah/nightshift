@@ -55,6 +55,23 @@ test('review copy contains only approved fields of one session and preserves PR 
   assert.throws(() => submissionLog(store, run), /Incomplete/);
 });
 
+test('exports known steps with their case and refuses unknown names or outcomes', t => {
+  const { store, session } = fixture(t);
+  const withStep = (name: string, outcome: string) => {
+    const run = session();
+    store.db.prepare(`UPDATE status SET event='shift.step', detail=json_set(json_remove(detail,'$.stage','$.pull'),
+      '$.name',?,'$.outcome',?) WHERE case_id=? AND json_extract(detail,'$.sequence')=2`).run(name, outcome, run);
+    return run;
+  };
+  const row = JSON.parse(submissionLog(store, withStep('publisher-branch', 'confirmed')).split('\n')[2]!);
+  assert.equal(row.step, 'publisher-branch');
+  assert.equal(row.outcome, 'confirmed');
+  assert.equal(row.issue, 31);
+  assert.equal(row.raw, undefined);
+  assert.throws(() => submissionLog(store, withStep('SECRET', 'confirmed')), /Incomplete/);
+  assert.throws(() => submissionLog(store, withStep('publisher-branch', 'SECRET')), /Incomplete/);
+});
+
 test('rejects short, idle, off-event, injected and clock-shifted evidence', t => {
   const { store, session } = fixture(t);
   const jumped = session();

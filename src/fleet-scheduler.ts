@@ -85,7 +85,7 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
       }
       return found.slice(-10);
     }
-    for (const slot of snapshot(store)) {
+    for (const slot of snapshot(store).sort((a, b) => a.updated.localeCompare(b.updated))) {
       if (pins.has(slot.key) && pins.get(slot.key) !== slot.pin) throw new Error('Fleet key reused for changed scope');
       known.add(slot.key);
       if (finished(slot.status)) { remember(slot); continue; }
