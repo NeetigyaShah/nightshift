@@ -113,6 +113,24 @@ test('returns a packet only after the exact reviewed repair verifies against liv
   assert.equal(packet?.evidence.after.id, 'an-head');
 });
 
+test('unattended remediation requires the exact independently inspected preapproved patch', async t => {
+  const f = await fixture(t);
+  const patchSha256 = 'a'.repeat(64);
+  const inspect = (digest: string) => collectSonarRemediation(f.config, f.anchor, { ...f.ports, inspectedPatch: digest });
+  assert.deepEqual(await inspect(patchSha256), { status: 'refused', reason: 'policy-diff-missing' });
+  await f.policy(doc => {
+    const { candidate: _candidate, ...review } = doc.diffs[0];
+    Object.assign(doc, { patches: [{ ...review, patchSha256 }] });
+    doc.diffs = [];
+  });
+  assert.deepEqual(await inspect('b'.repeat(64)), { status: 'refused', reason: 'policy-diff-missing' });
+  const result = await inspect(patchSha256);
+  assert.ok(result.status === 'ready');
+  assert.equal(result.decision.reason, 'finding-disappeared');
+  assert.equal(result.evidence.reviewedDiff.candidate, f.anchor.candidate);
+  assert.deepEqual(await f.read(), { status: 'refused', reason: 'policy-diff-missing' });
+});
+
 test('reads every page of both branches and the whole file universe', async t => {
   const f = await fixture(t);
   f.s.issues[mainBranch] = [{ ...f1 }, ...Array.from({ length: 150 }, (_, i) => ({ ...u1, key: `u${i}` }))];

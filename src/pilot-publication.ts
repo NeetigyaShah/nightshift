@@ -74,7 +74,7 @@ async function assertCheckout(state: string, repo: RepoConfig, approval: PilotAp
 
 /** Operator action only: nothing in the pilot run or its report calls this service. */
 export async function publishPilot(pilotConfig: Config, config: Config, pins: Pins,
-  options: { assertConfig: () => Promise<void>; fixture?: PilotPublicationFixture }): Promise<Outcome> {
+  options: { assertConfig: () => Promise<void>; fixture?: PilotPublicationFixture; preapprovedPatch?: true }): Promise<Outcome> {
   try {
     const selected = scope(pilotConfig, config, pins);
     if (!selected) return blocked('invalid-scope-or-pins');
@@ -88,6 +88,7 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
     try {
       const readLink = () => linkedRemediation(store, config, pilot, pins.base);
       const link = readLink();
+      if (options.preapprovedPatch && !link) return blocked('approval-unavailable');
       const publisher = digest(link ? [config, link] : config);
       if (publication && publication.publisher !== publisher) return blocked('authority-changed');
       const lease = store.claim(`${repo.slug.toLowerCase()}:issue:${pilot.issue}`, approval.caseId, leaseMs);
@@ -152,7 +153,8 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
         if (link) {
           const finding = link.pin.finding;
           signal.data = { key: finding.id, version: finding.version };
-          const acquire = options.fixture ? capabilities.remediation : remediationReader(config);
+          const acquire = options.fixture ? capabilities.remediation : remediationReader(config,
+            options.preapprovedPatch ? { inspectedPatch: approval.repair.vortex.diffSha256 } : undefined);
           ports.remediation = async anchor => {
             const packet = await acquire?.(anchor);
             if (!packet || packet.scope.instance !== link.pin.instance || packet.scope.rule !== link.rule ||

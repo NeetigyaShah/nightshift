@@ -5,7 +5,8 @@ import { hashTriage, record, triageScope, validateTriageConfig } from './issue-t
 import { createIssueGitHub } from './issue-triage-github.ts';
 import { decodeIssue, type IssueView } from './issue-triage-intake.ts';
 import { historyBinding, TriageJournal } from './issue-triage-journal.ts';
-import { pilotPublicationStage, readPilotOutcome } from './pilot-outcome.ts';
+import { pilotPublicationStage, readPilotOutcome, readPilotPublication } from './pilot-outcome.ts';
+import { publishPilot } from './pilot-publication.ts';
 import { pilotScenario } from './pilot.ts';
 import { sonarIntakeReport, validateSonarIntakeConfig } from './sonar-intake-runtime.ts';
 import { pilotCaseId } from './store.ts';
@@ -35,7 +36,7 @@ export function admission(journal: TriageJournal, triage: NonNullable<Config['tr
   return { id, revision: row.revision, commit: packet.commit, decision: hashTriage(decision), history: hashTriage(history) };
 }
 
-type Plans = { triage: Config; pilot: Config; sonar: Config };
+type Plans = { triage: Config; pilot: Config; sonar: Config; publisher?: Config };
 export function serialScope(plans: Plans) {
   const { triage, pilot, sonar } = plans;
   const settings = validateTriageConfig(triage), scanner = validateSonarIntakeConfig(sonar);
@@ -45,15 +46,15 @@ export function serialScope(plans: Plans) {
       settings.commit !== scanner.identity.sha || repo.sonarProject !== scanner.identity.project ||
       ![triage, pilot, sonar].every(c => c.repos.length === 1 && c.repos[0]?.slug === target.repo &&
         c.repos[0].path === repo.path && c.stateDir === pilot.stateDir)) throw new Error('Serial case scope mismatch');
-  return { settings, scanner, repo, target, id: pilotCaseId(target.repo, target.issue) };
+  return { settings, scanner, repo, target, project: repo.sonarProject, id: pilotCaseId(target.repo, target.issue) };
 }
 
 /** One scheduler tick. Each existing Omega workflow owns its own durable progress.
- * No publisher capability is accepted here. A blocked predecessor never starts an edit. */
+ * Only an explicitly configured shift can hand a verified result to the separate publisher. */
 export async function runSerialCase(plans: Plans, assertConfig: () => Promise<void>, fixture?: {
   tick: (config: Config) => Promise<void>; issue: () => Promise<unknown>; services: Services;
 }) {
-  const { settings, scanner, repo, target, id } = serialScope(plans);
+  const { settings, scanner, repo, target, project, id } = serialScope(plans);
   const tick = fixture?.tick ?? ((config: Config) => run(config, { once: true, triagePorts: { assertPolicy: assertConfig } }));
   await assertConfig();
   await tick(plans.triage);
@@ -75,7 +76,8 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
     store.db.exec('BEGIN IMMEDIATE');
     try {
       const prior = store.output(id, 'serial-sonar');
-      if ((prior && !isDeepStrictEqual(prior, binding)) || (!prior && store.state(id)) || store.output(id, pilotPublicationStage)) {
+      if ((prior && !isDeepStrictEqual(prior, binding)) || (!prior && store.state(id)) ||
+          (store.output(id, pilotPublicationStage) && (!plans.publisher || store.state(id)?.status !== 'done'))) {
         store.db.exec('ROLLBACK');
         return { status: 'held', reason: 'case-already-bound-or-handed-off' };
       }
@@ -115,6 +117,15 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
       } });
     }
     const pilot = readPilotOutcome(plans.pilot.stateDir, target, repo.sonarProject);
+    if (plans.publisher && pilot.outcome === 'local-inspection-recorded') {
+      const { approval } = readPilotPublication(plans.pilot.stateDir, target, project);
+      if (!approval || approval.caseId !== id || approval.repair.base !== settings.commit) {
+        return { status: 'held', reason: 'publication-approval-unavailable', pilot, scan };
+      }
+      const publication = await publishPilot(plans.pilot, plans.publisher,
+        { base: settings.commit, candidate: approval.repair.sha }, { assertConfig: verify, preapprovedPatch: true });
+      return { status: publication.status, publication, pilot: readPilotOutcome(plans.pilot.stateDir, target, repo.sonarProject), scan };
+    }
     return { status: pilot.outcome, pilot, scan: sonarIntakeReport(plans.sonar) };
   } finally { journal.close(); }
 }

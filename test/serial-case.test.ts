@@ -101,9 +101,11 @@ test('serial tick waits for canonical history and linked evidence, resumes once 
   assert.equal((await tick()).status, 'held');
 });
 
-test('case-run refuses CLI-supplied configuration paths before opening a file', async () => {
-  await assert.rejects(main(['case-run', '--triage-config', '../private.json', '--pilot-config', 'pilot.json',
-    '--sonar-config', 'sonar.json']), /no path arguments/);
+test('case commands refuse CLI-supplied configuration paths before opening a file', async () => {
+  for (const action of ['case-run', 'case-shift']) {
+    await assert.rejects(main([action, '--triage-config', '../private.json', '--pilot-config', 'pilot.json',
+      '--sonar-config', 'sonar.json']), /no path arguments/);
+  }
 });
  
 test('token-only URL credentials are removed before issue storage and log output', () => {

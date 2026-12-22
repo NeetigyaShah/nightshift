@@ -43,7 +43,7 @@ import type { Config } from './types.ts';
 
 type Remediation = NonNullable<PublisherCapabilities['remediation']>;
 type Anchor = Parameters<Remediation>[0];
-export type SonarRemediationPorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; now?: () => number };
+export type SonarRemediationPorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; now?: () => number; inspectedPatch?: string };
 export type SonarRemediationRead =
   | { status: 'ready'; scope: TrustedScope; evidence: EvidencePacket; decision: RemediationDecision }
   | { status: 'refused'; reason: string };
@@ -118,7 +118,7 @@ function parseDiff(v: unknown, now: number): DiffRow {
     findingStatusChanges: d.findingStatusChanges as DiffFact, weakenedTests: d.weakenedTests as DiffFact };
 }
 
-function readPolicyFile(stateDir: string, now: number): { scopes: ScopeRow[]; diffs: DiffRow[] } {
+function readPolicyFile(stateDir: string, now: number, candidate: string) {
   let text: string;
   try {
     const dir = trustedStateDirectory(stateDir), file = join(dir, sonarRemediationPolicyFile);
@@ -143,10 +143,18 @@ function readPolicyFile(stateDir: string, now: number): { scopes: ScopeRow[]; di
   } catch (error) { return error instanceof Refusal ? refuse(error.message) : refuse('policy-unavailable'); }
   let doc: unknown;
   try { doc = JSON.parse(text); } catch { return refuse('policy-invalid'); }
-  need(object(doc) && exactKeys(doc, ['version', 'scopes', 'diffs']) && doc.version === 1 && Array.isArray(doc.scopes) &&
-    Array.isArray(doc.diffs) && doc.scopes.length <= 1000 && doc.diffs.length <= 1000, 'policy-invalid');
-  const d = doc as { scopes: unknown[]; diffs: unknown[] };
-  return { scopes: d.scopes.map(parseScope), diffs: d.diffs.map(v => parseDiff(v, now)) };
+  need(object(doc) && exactKeys(doc, doc.patches === undefined ? ['version', 'scopes', 'diffs'] : ['version', 'scopes', 'diffs', 'patches']) &&
+    doc.version === 1 && Array.isArray(doc.scopes) && Array.isArray(doc.diffs) &&
+    doc.scopes.length <= 1000 && doc.diffs.length <= 1000, 'policy-invalid');
+  const policy = doc as { scopes: unknown[]; diffs: unknown[]; patches?: unknown[] };
+  const patches = policy.patches === undefined ? [] : policy.patches;
+  if (!Array.isArray(patches) || patches.length > 1000) return refuse('policy-invalid');
+  return { scopes: policy.scopes.map(parseScope), diffs: policy.diffs.map(v => parseDiff(v, now)),
+    patches: patches.map((value: unknown) => {
+      if (!object(value) || Object.hasOwn(value, 'candidate') || !sha256(value.patchSha256)) return refuse('policy-invalid');
+      const { patchSha256, ...fields } = value;
+      return { ...parseDiff({ ...fields, candidate }, now), patchSha256 };
+    }) };
 }
 
 // ---- Sonar client ------------------------------------------------------------------
@@ -384,7 +392,7 @@ async function baselineTask(api: Api, id: Identity, analysisId: string): Promise
 
 const normalizedUrl = (u: URL) => `${u.origin}${u.pathname.replace(/\/$/, '')}`;
 
-function matchPolicy(config: Config, anchor: Anchor, now: number) {
+function matchPolicy(config: Config, anchor: Anchor, now: number, inspectedPatch?: string) {
   need(typeof anchor.sonarUrl === 'string' && typeof config.sonarUrl === 'string', 'sonar-config');
   const base = URL.parse(config.sonarUrl!), pinned = URL.parse(anchor.sonarUrl);
   need(base && pinned && base.protocol === 'https:' && !base.username && !base.password && !base.search && !base.hash &&
@@ -393,7 +401,7 @@ function matchPolicy(config: Config, anchor: Anchor, now: number) {
   need(repo && repo.sonarProject === anchor.project && token(anchor.project), 'sonar-config');
   need(sha1(anchor.base) && sha1(anchor.candidate) && anchor.base !== anchor.candidate && anchor.baseBranch !== anchor.branch &&
     token(anchor.taskId) && token(anchor.analysisId) && token(anchor.findingKey) && sha256(anchor.findingVersion), 'anchor-invalid');
-  const policy = readPolicyFile(config.stateDir, now);
+  const policy = readPolicyFile(config.stateDir, now, anchor.candidate);
   const url = normalizedUrl(base!);
   const scopes = policy.scopes.filter(s => s.repository === anchor.repository && s.project === anchor.project &&
     s.baseBranch === anchor.baseBranch && s.base === anchor.base && s.findingKey === anchor.findingKey);
@@ -401,10 +409,11 @@ function matchPolicy(config: Config, anchor: Anchor, now: number) {
   const scope = scopes[0]!;
   need(scope.findingVersion === anchor.findingVersion && URL.parse(scope.sonarUrl) && normalizedUrl(URL.parse(scope.sonarUrl)!) === url,
     'policy-scope-mismatch');
-  const diffs = policy.diffs.filter(d => d.caseId === anchor.caseId && d.signalId === anchor.signalId && d.repository === anchor.repository &&
+  const authorized = inspectedPatch === undefined ? policy.diffs : policy.patches.filter(d => d.patchSha256 === inspectedPatch);
+  const diffs = authorized.filter(d => d.caseId === anchor.caseId && d.signalId === anchor.signalId && d.repository === anchor.repository &&
     d.project === anchor.project && d.base === anchor.base && d.branch === anchor.branch && d.candidate === anchor.candidate);
   need(diffs.length === 1, diffs.length ? 'policy-ambiguous' : 'policy-diff-missing');
-  const others = policy.diffs.filter(d => d.repository === anchor.repository && d.project === anchor.project && d.candidate === anchor.candidate);
+  const others = authorized.filter(d => d.repository === anchor.repository && d.project === anchor.project && d.candidate === anchor.candidate);
   need(others.length === 1, 'policy-ambiguous');
   return { base: base!, instance: digest([base!.origin, base!.pathname.replace(/\/$/, '')]), scope, diff: diffs[0]! };
 }
@@ -412,7 +421,7 @@ function matchPolicy(config: Config, anchor: Anchor, now: number) {
 export async function collectSonarRemediation(config: Config, anchor: Anchor, ports: SonarRemediationPorts = {}): Promise<SonarRemediationRead> {
   try {
     const now = (ports.now ?? Date.now)();
-    const { base, instance, scope: row, diff } = matchPolicy(config, anchor, now);
+    const { base, instance, scope: row, diff } = matchPolicy(config, anchor, now, ports.inspectedPatch);
     const scope: TrustedScope = { repository: row.repository, instance, project: row.project, rule: row.rule, findingKey: row.findingKey,
       contextScheme: row.contextScheme, baseline: { branch: row.baseBranch, sha: row.base },
       candidate: { branch: anchor.branch, sha: anchor.candidate }, policy: row.policy, files: row.files };
