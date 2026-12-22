@@ -1,7 +1,10 @@
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { sonarRemediationPolicyFile } from './sonar-remediation-reader.ts';
+import { causeReceiptFile } from './sonar-case-reader.ts';
 import { localTriage } from './local-triage.ts';
 import { run } from './crew.ts';
 import { readCaseHistory } from './case-history.ts';
@@ -119,24 +122,57 @@ async function pilotPublish(flags: string[], fixture?: PilotPublicationFixture) 
 export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; sonarIntakePorts?: SonarIntakePorts; pilotPublicationFixture?: PilotPublicationFixture; print?: (line: string) => void } = {}): Promise<void> {
   const print = options.print ?? console.log;
   const [action, ...flags] = args;
-  if (action === 'case-run') {
-    if (flags.length) throw new Error('Usage: case-run (no path arguments)');
+  if (action === 'case-run' || action === 'case-shift') {
+    if (flags.length) throw new Error(`Usage: ${action} (no path arguments)`);
+    const unattended = action === 'case-shift';
     const directory = operatorStateDirectory('serial-config');
-    const paths = ['triage.json', 'pilot.json', 'sonar.json'].map(name => resolve(directory, name));
+    const names = ['triage.json', 'pilot.json', 'sonar.json'];
+    if (unattended) names.push('publisher.json');
+    const paths = names.map(name => resolve(directory, name));
     const pins = new Map<string, { path: string; digest: string }>();
     const load = (file: string) => readConfig(file, operatorStateDirectory, (path, text) => pins.set(file, { path, digest: hashTriage(text) }));
-    const [triage, pilot, sonar] = await Promise.all(paths.map(async path => {
+    const [triage, pilot, sonar, publisher] = await Promise.all(paths.map(async path => {
       if (await realpath(path) !== path) throw new Error('Serial configuration must not be redirected');
+      if (unattended) {
+        const entry = await lstat(path), uid = process.getuid?.();
+        if (!entry.isFile() || entry.nlink !== 1 || uid === undefined || entry.uid !== uid || (entry.mode & 0o022)) {
+          throw new Error('Shift requires protected operator files on Linux');
+        }
+      }
       return load(path);
     }));
-    if (new Set(Array.from(pins.values(), pin => pin.path)).size !== 3) throw new Error('Expected separate triage, pilot and Sonar configurations');
-    const result = await runSerialCase({ triage, pilot, sonar }, async () => {
+    if (!triage || !pilot || !sonar || new Set(Array.from(pins.values(), pin => pin.path)).size !== paths.length) {
+      throw new Error('Expected separate serial configurations');
+    }
+    if (unattended) {
+      if (publisher?.publish !== true || publisher.stateDir !== pilot.stateDir) throw new Error('Missing matching shift publisher configuration');
+      for (const name of [sonarRemediationPolicyFile, causeReceiptFile]) {
+        const policy = resolve(pilot.stateDir, name);
+        const entry = await lstat(policy);
+        if (!entry.isFile() || entry.nlink !== 1 || entry.size > 1024 * 1024 || await realpath(policy) !== policy ||
+            entry.uid !== process.getuid?.() || (entry.mode & 0o022)) throw new Error('Shift requires protected remediation and cause approvals');
+        pins.set(policy, { path: policy, digest: hashTriage(await readFile(policy, 'utf8')) });
+      }
+    }
+    const assertConfig = async () => {
       for (const [file, pin] of pins) {
         const path = await realpath(file);
+        if (unattended) {
+          const entry = await lstat(file);
+          if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid?.() ||
+              (entry.mode & 0o022) || entry.size > 1024 * 1024) throw new TriageFault('operator-config-changed');
+        }
         if (path !== pin.path || pin.digest !== hashTriage(await readFile(path, 'utf8'))) throw new TriageFault('operator-config-changed');
       }
-    });
-    print(redact({ event: 'case.tick', ...result }));
+    };
+    const end = performance.now() + (unattended ? 6 * 60 * 60_000 : 0);
+    do {
+      const result = await runSerialCase({ triage, pilot, sonar, publisher }, assertConfig);
+      print(redact({ time: new Date().toISOString(), event: 'case.tick', ...result }));
+      const remaining = end - performance.now();
+      if (!unattended || remaining <= 0) break;
+      await delay(Math.min(60_000, remaining));
+    } while (performance.now() < end);
     return;
   }
   if (action === 'pilot-publish') {
@@ -179,7 +215,7 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     if (note) print(JSON.parse(redact(note)));
     return;
   }
-  if (!['run', 'report', 'case-history'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | case-history --config PILOT | case-run | pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
+  if (!['run', 'report', 'case-history'].includes(action ?? '')) throw new Error('Usage: run --config PATH [--once] | report --config PATH | case-history --config PILOT | case-run | case-shift | pilot-publish --pilot-config PATH --config PATH --base FULL_SHA --candidate FULL_SHA | pilot-handoff approve|record|withdraw | local-triage --snapshot PATH --state-dir DIRECTORY');
   let file: string | undefined;
   let once = false;
   for (let i = 0; i < flags.length; i++) {

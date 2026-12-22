@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import { main } from '../src/cli.ts';
 import { run, type Services } from '../src/crew.ts';
 import { readPilotOutcome } from '../src/pilot-outcome.ts';
+import { linkedPilotInspection } from '../src/sonar-pilot-inspection.ts';
+import { pilotCaseId } from '../src/store.ts';
 import type { PilotPublicationFixture } from '../src/pilot-publication.ts';
 import type { Config, RepoConfig, Signal } from '../src/types.ts';
 
@@ -148,4 +150,6 @@ test('settled pilot is no-write; explicit exact approval gates and reconciles th
   const report = readPilotOutcome(stateDir, pilot, project);
   assert.equal(report.outcome, 'local-inspection-recorded');
   assert.deepEqual('publicationHandoff' in report && report.publicationHandoff, { status: 'published', base, candidate, pullRequest: 1 });
+  const linked = linkedPilotInspection(stateDir, project, { repository: slug, issue: pilot.issue, caseId: pilotCaseId(slug, pilot.issue), base });
+  assert.deepEqual('publication' in linked && linked.publication, { status: 'published', base, candidate, pullRequest: 1 });
 });

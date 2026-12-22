@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { decideSonarRemediation } from '../src/sonar-remediation-evidence.ts';
-import { collectSonarRemediation, describeSonarRemediationBaseline, remediationReader, sonarContextScheme,
+import { approvedScan, collectSonarRemediation, describeSonarRemediationBaseline, remediationReader, sonarContextScheme,
   sonarRemediationPolicyFile } from '../src/sonar-remediation-reader.ts';
 import type { Config } from '../src/types.ts';
 
@@ -111,6 +111,28 @@ test('returns a packet only after the exact reviewed repair verifies against liv
   const packet = await remediationReader(f.config, f.ports)(f.anchor);
   assert.equal(packet?.scope.findingKey, 'f1');
   assert.equal(packet?.evidence.after.id, 'an-head');
+});
+
+test('unattended remediation requires the exact independently inspected preapproved patch', async t => {
+  const f = await fixture(t);
+  const patchSha256 = 'a'.repeat(64);
+  const inspect = (digest: string) => collectSonarRemediation(f.config, f.anchor, { ...f.ports, inspectedPatch: digest });
+  assert.deepEqual(await inspect(patchSha256), { status: 'refused', reason: 'policy-diff-missing' });
+  await f.policy(doc => {
+    const { candidate: _candidate, ...review } = doc.diffs[0];
+    Object.assign(doc, { patches: [{ ...review, patchSha256 }] });
+    doc.diffs = [];
+  });
+  assert.deepEqual(await inspect('b'.repeat(64)), { status: 'refused', reason: 'policy-diff-missing' });
+  assert.equal(approvedScan(f.config, f.anchor, 'b'.repeat(64), rule), false);
+  assert.equal(approvedScan(f.config, { ...f.anchor, branch: 'other' }, patchSha256, rule), false);
+  assert.equal(approvedScan(f.config, f.anchor, patchSha256, rule), true);
+  assert.equal(f.calls.length, 0);
+  const result = await inspect(patchSha256);
+  assert.ok(result.status === 'ready');
+  assert.equal(result.decision.reason, 'finding-disappeared');
+  assert.equal(result.evidence.reviewedDiff.candidate, f.anchor.candidate);
+  assert.deepEqual(await f.read(), { status: 'refused', reason: 'policy-diff-missing' });
 });
 
 test('reads every page of both branches and the whole file universe', async t => {

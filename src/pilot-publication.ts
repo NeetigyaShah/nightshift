@@ -6,7 +6,7 @@ import { pilotPublicationStage, readPilotPublication, type PilotApproval, type P
 import { publish, publisherCapabilities } from './publisher.ts';
 import { confirmLinkedCase, linkedRemediation } from './linked-remediation.ts';
 import { productionCaseEvidence } from './sonar-case-reader.ts';
-import { remediationReader } from './sonar-remediation-reader.ts';
+import { approvedScan, remediationReader } from './sonar-remediation-reader.ts';
 import type { SonarCaseEvidence } from './sonar-case-admission.ts';
 import { assertPilotBinding } from './repair.ts';
 import { trustedStateDirectory } from './state-path.ts';
@@ -74,7 +74,7 @@ async function assertCheckout(state: string, repo: RepoConfig, approval: PilotAp
 
 /** Operator action only: nothing in the pilot run or its report calls this service. */
 export async function publishPilot(pilotConfig: Config, config: Config, pins: Pins,
-  options: { assertConfig: () => Promise<void>; fixture?: PilotPublicationFixture }): Promise<Outcome> {
+  options: { assertConfig: () => Promise<void>; fixture?: PilotPublicationFixture; preapprovedPatch?: true }): Promise<Outcome> {
   try {
     const selected = scope(pilotConfig, config, pins);
     if (!selected) return blocked('invalid-scope-or-pins');
@@ -88,6 +88,7 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
     try {
       const readLink = () => linkedRemediation(store, config, pilot, pins.base);
       const link = readLink();
+      if (options.preapprovedPatch && !link) return blocked('approval-unavailable');
       const publisher = digest(link ? [config, link] : config);
       if (publication && publication.publisher !== publisher) return blocked('authority-changed');
       const lease = store.claim(`${repo.slug.toLowerCase()}:issue:${pilot.issue}`, approval.caseId, leaseMs);
@@ -151,8 +152,13 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
         const ports = { ...capabilities };
         if (link) {
           const finding = link.pin.finding;
+          if (options.preapprovedPatch) {
+            ports.approveScan = anchor => anchor.baseBranch === link.branch &&
+              approvedScan(config, anchor, approval.repair.vortex.diffSha256, link.rule);
+          }
           signal.data = { key: finding.id, version: finding.version };
-          const acquire = options.fixture ? capabilities.remediation : remediationReader(config);
+          const acquire = options.fixture ? capabilities.remediation : remediationReader(config,
+            options.preapprovedPatch ? { inspectedPatch: approval.repair.vortex.diffSha256 } : undefined);
           ports.remediation = async anchor => {
             const packet = await acquire?.(anchor);
             if (!packet || packet.scope.instance !== link.pin.instance || packet.scope.rule !== link.rule ||

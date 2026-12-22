@@ -38,6 +38,7 @@ export type PublisherCapabilities = {
   syncDirectory: (dir: string) => Promise<void>;
   // Trusted in-process only. Authenticate the instance at sonarUrl and obtain
   // normalized receipts and independently pinned scope, not signal/model claims.
+  approveScan?: (anchor: Omit<RemediationAnchor, 'taskId' | 'analysisId'>) => boolean;
   remediation?: (anchor: RemediationAnchor) => Promise<{ scope: TrustedScope; evidence: EvidencePacket } | undefined>;
 };
 class PublicationFault extends Error {}
@@ -306,6 +307,12 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       requireThat(response.ok, 'Sonar API capability unavailable');
       const text = await response.text(); requireThat(text.length < 2_000_000, 'Sonar response too large'); return JSON.parse(text);
     };
+    const scanAnchor = sonarRepair && Object.freeze({ caseId, signalId: sonarRepair.signalId,
+      findingKey: sonarRepair.findingKey, findingVersion: sonarRepair.findingVersion, repository: repo.slug,
+      sonarUrl: sonar.toString(), project: repo.sonarProject, baseBranch, base: repair.base, branch, candidate: repair.sha });
+    if (capabilities.approveScan) {
+      requireThat(scanAnchor && capabilities.approveScan(scanAnchor), 'No matching patch approval for scanner submission');
+    }
     const scanKey = `scan:${repair.sha}:${repair.base}:${branch}`;
     let scan = receipt.effects[scanKey];
     if (!scan) {
@@ -352,10 +359,9 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     const analysisUrl = sonarEndpoint('api/qualitygates/project_status', { analysisId });
     const gate = await sonarGet(analysisUrl);
     requireThat(gate.projectStatus?.status === 'OK' && Array.isArray(gate.projectStatus.conditions) && gate.projectStatus.conditions.length > 0 && gate.projectStatus.conditions.every((c: any) => c.status === 'OK' || c.status === 'NOT_COMPUTED'), 'Sonar quality gate missing or failed');
-    if (sonarRepair) {
-      const { read, findingKey, findingVersion, signalId } = sonarRepair;
-      const anchor = Object.freeze({ caseId, signalId, findingKey, findingVersion, repository: repo.slug,
-        sonarUrl: sonar.toString(), project: repo.sonarProject, baseBranch, base: repair.base, branch, candidate: repair.sha, taskId, analysisId });
+    if (sonarRepair && scanAnchor) {
+      const { read, findingKey, findingVersion } = sonarRepair;
+      const anchor = Object.freeze({ ...scanAnchor, taskId, analysisId });
       const packet = await read(anchor);
       requireThat(packet, 'Trusted Sonar remediation evidence unavailable');
       const { scope, evidence } = packet;

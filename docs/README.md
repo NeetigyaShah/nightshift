@@ -1,12 +1,18 @@
 # NightCrew · start here
 
-**Active release: [#4 — Sonar remediation](https://github.com/NeetigyaShah/nightshift/issues/4).** #1–3 merged through PR #19. This integration combines #20–22 locally; it is not live qualification. #5 covers the authorized end-to-end campaign. #6–9 remain queued.
+**Active release: [#4 — Sonar remediation](https://github.com/NeetigyaShah/nightshift/issues/4).** #20–22 merged into main. #5 covers the authorized end-to-end campaign. #6–9 remain queued.
 
 Run one bounded tick with `node src/cli.ts case-run`. Provision `triage.json`, `pilot.json` and `sonar.json` in the private `serial-config` directory under `NIGHTCREW_STATE_ROOT` (default `~/.nightcrew-state`). CLI path overrides are refused. Use three separate no-write configs with the same state name, checkout and repository. Pin the triage commit to the Sonar baseline and use history review `report`. Repeat until the issue has a supported bug decision, complete canonical history and independently reviewed finding. Duplicate, ambiguous and stale inputs hold. Do not switch a bound case to standalone pilot mode.
 
 Use `node src/cli.ts case-history --config PILOT` for bounded same-issue decisions, earlier attempts and redacted investigator/inspector excerpts. No session exports or raw chat are ingested. History never grants authority. The bundled worker handles non-UI cases only.
 
 Provision private `sonar-cause.json` and `sonar-remediation-policy.json` under the resolved state directory using the schemas in `src/sonar-case-reader.ts` and `src/sonar-remediation-reader.ts`. Independently review the issue/finding identity and the exact candidate diff. Provide authenticated GitHub and Sonar reads. `case-run` cannot publish: use the separately approved `pilot-publish` handoff. A linked case requires matching live analysis and gate evidence; missing evidence does not authorize generic publication.
+
+For a bounded unattended publication run on Linux, add a protected `publisher.json` alongside the three serial configs. Use the same repository and state namespace; enable `publish` only in that publisher config. In the protected remediation policy use a `patches` entry with the same fields as a `diffs` entry, replacing `candidate` with the `patchSha256` of the exact independently reviewed Git diff. Review the diff before the run, but never give it to Tirion as a prepared result. The worker must independently produce and verify a matching patch; an unexpected patch is held, not approved. A matching digest does not replace behavioral verification, Vortex, the live Sonar comparison, or the unchanged quality gate.
+
+Run `node src/cli.ts case-shift` with no arguments. Before starting, provision both `sonar-cause.json` and `sonar-remediation-policy.json` in the case state directory. The shift pins both approvals and all four configs. It checks the patch, rule and branch before scanner upload, including after restart, and checks policy again against the returned analysis. The shift runs serial ticks for six hours. Redirect timestamped JSON lines to a private log and redact before sharing. Keep the same state for retry or a separate restart drill. `case-run` remains no-write. This single-case mode does not itself prove the mixed-workload requirements of #5.
+
+The Sonar intake report shows the linked pilot’s publication status and PR number when recorded. A published case no longer reports a missing approval. This is a read-only view of the receipt, not permission for another publication.
 
 New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
