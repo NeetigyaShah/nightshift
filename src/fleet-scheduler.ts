@@ -12,7 +12,7 @@ export type Tick = { status: 'waiting' | 'held' | 'no-repair' | 'stale-base' | '
   { status: 'published'; pull: Pull };
 type Status = Review | Tick['status'] | 'reserved' | 'retry';
 type Slot = { key: string; pin: string; status: Status; due: number; failures: number; fingerprint?: string; pull?: Pull;
-  issue: number; base: string; caseId: string; updated: string; causeKey: string };
+  issue: number; base: string; caseId: string; updated: string; repo: string; cause: string; paths: string[]; resources: string[] };
 export type RelatedPull = { issue: number; number: number; status: 'merged' | 'closed' };
 export type FleetPorts = {
   assertConfig(): Promise<void>;
@@ -33,7 +33,8 @@ export function executionBudget(config: FleetConfig, cpus = availableParallelism
   return Math.max(0, Math.min(ceiling, config.limit, config.workers, cpus, Math.floor(free / (config.memoryMiB * 1024 ** 2))));
 }
 
-export function overlaps(a: FleetCase, b: FleetCase) {
+type Reach = Pick<FleetCase, 'issue' | 'cause' | 'paths' | 'resources'>;
+export function overlaps(a: Reach, b: Reach) {
   return a.issue === b.issue || a.cause === b.cause || a.resources.some(key => b.resources.includes(key)) ||
     a.paths.some(left => b.paths.some(right => left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)));
 }
@@ -72,13 +73,17 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
     const pins = new Map(config.cases.map(entry => [entry.key, hashTriage([config.repo, config.branch, entry])]));
     const active = new Map<string, Slot>();
     const known = new Set<string>();
-    const history = new Map<string, RelatedPull[]>();
+    // Settled PRs are shared with exactly the cases that had to wait for them: same overlap rule, newest ten.
+    const settled: Slot[] = [];
     function remember(slot: Slot) {
-      if (!slot.pull || (slot.status !== 'merged' && slot.status !== 'closed')) return;
-      const prior = history.get(slot.causeKey) ?? [];
-      prior.push({ issue: slot.issue, number: slot.pull.number, status: slot.status });
-      if (prior.length > 10) prior.shift();
-      history.set(slot.causeKey, prior);
+      if (slot.pull && slot.repo === config.repo) settled.push(slot);
+    }
+    function related(entry: FleetCase) {
+      const found: RelatedPull[] = [];
+      for (const { issue, pull, status, ...reach } of settled) {
+        if ((status === 'merged' || status === 'closed') && overlaps({ ...reach, issue }, entry)) found.push({ issue, number: pull!.number, status });
+      }
+      return found.slice(-10);
     }
     for (const slot of snapshot(store)) {
       if (pins.has(slot.key) && pins.get(slot.key) !== slot.pin) throw new Error('Fleet key reused for changed scope');
@@ -125,7 +130,7 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
         }
         const slot: Slot = { key: entry.key, pin: pins.get(entry.key)!, status: 'reserved', due: now, failures: 0,
           issue: entry.issue, base: entry.base, caseId: pilotCaseId(config.repo, entry.issue), updated: new Date(now).toISOString(),
-          causeKey: hashTriage([config.repo.toLowerCase(), entry.cause]) };
+          repo: config.repo, cause: entry.cause, paths: entry.paths, resources: entry.resources };
         persist(slot);
         active.set(entry.key, slot);
         event(slot, 0);
@@ -142,7 +147,7 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
         await guard();
         if (slot.pull) slot.status = await ports.inspect(entry, slot.pull);
         else {
-          const result = await ports.tick(entry, guard, bind, history.get(slot.causeKey));
+          const result = await ports.tick(entry, guard, bind, related(entry));
           if (result.status === 'published') slot.pull = result.pull;
           slot.status = result.status;
         }

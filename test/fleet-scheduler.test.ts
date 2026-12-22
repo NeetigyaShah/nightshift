@@ -94,10 +94,10 @@ test('open, conflicting and mergeable PRs survive coordinator restarts; only mer
   } finally { restart.close(); }
 });
 
-test('a merged cause shares only the prior PR reference; a moved base requires independent reapproval', async t => {
+test('a merged overlapping case shares only its PR reference; a moved base requires independent reapproval', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 100000 });
   const { store, ports, config } = fixture(t, 2);
-  const first = item(1), other = { ...item(2), cause: first.cause };
+  const first = item(1), other = { ...item(2), paths: ['src/f1/inner'] };
   const run = (cases: FleetCase[]) => scheduleFleet(store, { ...config, cases }, ports, { once: true, budget: () => 2 });
   const seen: unknown[] = [];
   ports.tick = async (entry, _guard, _bind, history) => {
@@ -111,6 +111,10 @@ test('a merged cause shares only the prior PR reference; a moved base requires i
   assert.equal((await run([first, other])).cases.find(s => s.issue === 2)?.status, 'stale-base');
   const revised = { ...other, key: 'again', base: 'd'.repeat(40) };
   assert.equal((await run([revised])).active, 1);
+  await scheduleFleet(store, { ...config, cases: [revised, item(3)] }, { ...ports, tick: async (entry, _g, _b, history) => {
+    if (entry.issue === 3) assert.deepEqual(history, []);
+    return { status: 'waiting' };
+  } }, { once: true, budget: () => 2 });
   const reference = [{ issue: 1, number: 99, status: 'merged' }];
   assert.deepEqual(seen, [reference, reference]);
 });

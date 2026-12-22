@@ -41,11 +41,15 @@ export function admission(journal: TriageJournal, triage: NonNullable<Config['tr
 
 // Conclusive, reviewed non-action for the exact live issue. Retryable preflight, provider and history waits are not terminal.
 const stopAbstentions: Record<string, true> = { 'insufficient-evidence': true, 'unconfirmed-classification': true, 'no-supported-recommendations': true };
+// A maintainer can lift these at any time, so the case waits with its slot and scope instead of ending.
+export function maintainerPause(triage: NonNullable<Config['triage']>, issue: IssueView) {
+  if (issue.labels.some(label => triage.policy.holdLabels.some(hold => hold.toLowerCase() === label.toLowerCase()))) return 'maintainer-hold';
+  if (issue.locked) return 'issue-locked';
+}
 export function conclusiveNonAction(journal: TriageJournal, triage: NonNullable<Config['triage']>, issue: IssueView): string | undefined {
   if (issue.bot) return;
   if (issue.state === 'closed') return 'issue-closed';
-  if (issue.labels.some(label => triage.policy.holdLabels.some(hold => hold.toLowerCase() === label.toLowerCase()))) return 'maintainer-hold';
-  if (issue.locked) return 'issue-locked';
+  if (maintainerPause(triage, issue)) return;
   const row = journal.case(hashTriage([journal.scope, issue.number, issue.revision]));
   if (!row || row.state !== 'done' || !journal.latestCase(row)) return;
   if (!row.packet) return row.reason === 'unsafe-or-oversize-input' ? row.reason : undefined;
@@ -113,8 +117,8 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
       const reason = plans.fleet && idle && seen.issue ? conclusiveNonAction(journal, settings, seen.issue) : undefined;
       if (reason === 'history-duplicate') plans.record?.('duplicate');
       else if (reason === 'history-already-fixed') plans.record?.('already-fixed');
-      else if (reason === 'maintainer-hold' || reason === 'issue-closed' || reason === 'issue-locked') plans.record?.(reason);
-      else if (!reason) plans.record?.('history-held');
+      else if (reason === 'issue-closed') plans.record?.(reason);
+      else if (!reason) plans.record?.((seen.issue && maintainerPause(settings, seen.issue)) ?? 'history-held');
       step('serial-admission', reason ? 'skipped' : 'waiting', target.issue);
       return reason ? { status: 'no-repair', reason, caseId: id } : { status: 'held', reason: 'triage-or-history-not-admitted' };
     }

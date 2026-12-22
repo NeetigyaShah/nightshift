@@ -1,6 +1,6 @@
 # NightCrew · start here
 
-**Active release: [#5 — Acceptance A](https://github.com/NeetigyaShah/nightshift/issues/5), readiness only.** #1–#4 are merged into main. The timed run, restart drill and live target are still open. #6–9 remain queued. Every command records a [timestamped step log](../README.md#timestamped-work-log).
+**Active release: [#5 — Acceptance A](https://github.com/NeetigyaShah/nightshift/issues/5), readiness only.** #1–#4 are merged into main. The timed run, restart drill and live target are still open. #6–9 remain queued. Commands that do work (`run`, `case-run`, `case-shift`, `fleet-shift`, `pilot-publish`, `pilot-handoff`, `local-triage`) record a [timestamped step log](../README.md#timestamped-work-log); read-only reports do not.
 
 Run one bounded tick with `node src/cli.ts case-run`. Provision `triage.json`, `pilot.json` and `sonar.json` in the private `serial-config` directory under `NIGHTCREW_STATE_ROOT` (default `~/.nightcrew-state`). CLI path overrides are refused. Use three separate no-write configs with the same state name, checkout and repository. Pin the triage commit to the Sonar baseline and use history review `report`. Repeat until the issue has a supported bug decision, complete canonical history and independently reviewed finding. Duplicate, ambiguous and stale inputs hold. Do not switch a bound case to standalone pilot mode.
 

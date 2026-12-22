@@ -30,7 +30,10 @@ export function beginEvidence(store: Store, repo: string, release: string) {
   const record: RecordWork = ({ issue, base }, stage, pull) => log('work', { issue, base, stage, pull });
   function trace<T>({ issue, base }: Case, work: () => Promise<T>, sweep = false) {
     return withSteps((name, outcome, subject) => {
-      if (!sweep && subject !== undefined && subject !== issue) throw new Error('Step belongs to another issue');
+      if (!sweep && subject !== undefined && subject !== issue) {
+        sequence++; // Never misattribute it; the gap invalidates this run's export.
+        return;
+      }
       log('step', { issue: subject ?? issue, base, name, outcome });
     }, work);
   }

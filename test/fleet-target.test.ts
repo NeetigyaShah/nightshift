@@ -7,7 +7,7 @@ import { triageScope, validateTriageConfig } from '../src/issue-triage-config.ts
 import { decodeIssue } from '../src/issue-triage-intake.ts';
 import { TriageJournal } from '../src/issue-triage-journal.ts';
 import { runIssueTriage } from '../src/issue-triage-runtime.ts';
-import { conclusiveNonAction, runSerialCase, serialScope } from '../src/serial-case.ts';
+import { conclusiveNonAction, maintainerPause, runSerialCase, serialScope } from '../src/serial-case.ts';
 import { defaultServices } from '../src/crew.ts';
 import type { Config } from '../src/types.ts';
 import { protocolFixture } from './fixtures/issue-triage-protocol.ts';
@@ -82,7 +82,11 @@ test('a closed target is recorded without model work and terminal mapping needs 
       assert.equal(conclusiveNonAction(journal, settings, view(5)), 'non-bug-docs');
       // A supported bug still waits for history; it is retryable, not terminal.
       assert.equal(conclusiveNonAction(journal, settings, view(6)), undefined);
-      assert.equal(conclusiveNonAction(journal, settings, view(7)), 'maintainer-hold');
+      // A hold or lock can be lifted, so it pauses the case rather than ending it.
+      assert.equal(conclusiveNonAction(journal, settings, view(7)), undefined);
+      assert.equal(maintainerPause(settings, view(7)), 'maintainer-hold');
+      assert.equal(conclusiveNonAction(journal, settings, { ...view(5), locked: true }), undefined);
+      assert.equal(maintainerPause(settings, { ...view(5), locked: true }), 'issue-locked');
       assert.equal(conclusiveNonAction(journal, settings, { ...view(5), revision: 'f'.repeat(64) }), undefined);
     } finally { journal.close(); }
   } finally { await f.close(); }

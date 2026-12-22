@@ -9,6 +9,10 @@ import { step, type StepName } from './workflow-log.ts';
 type Receipt = { scope: string; effects: Record<string, { state: 'pending' | 'done'; value?: unknown }> };
 const sha = /^[0-9a-f]{40}$/;
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+// Shared with the read-only fleet view so both always look for the same branch and marker.
+export const publicationScope = (slug: string, subject: unknown) => JSON.stringify([slug, subject]);
+export const publicationMarker = (scope: string) => `<!-- nightcrew:${digest(scope)} -->`;
+export const publicationBranch = (scope: string, botId: number) => `nightcrew/${botId}/${digest(scope).slice(0, 32)}`;
 const safeText = (s: string) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/@/g, '@\u200b').replace(/https?:\/\/\S+|\b(?:gh[pousr]_[\w]+|github_pat_[\w]+)\b/g, '[redacted]').slice(0, 1500);
 const activePublications = new Set<string>();
 const evidenceRef = /^sha256:[a-f0-9]{64}$/;
@@ -124,7 +128,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     const root = await realpath(repo.path);
     const stateRoot = resolve(config.stateDir);
     requireThat(!inside(root, stateRoot), 'Publisher state must be outside the target checkout');
-    const scope = JSON.stringify([repo.slug, assessment.disposition === 'duplicate' || assessment.disposition === 'already-fixed' ? [signal.issue, assessment.disposition, assessment.canonicalIssue ?? assessment.fixRef] : caseId]);
+    const scope = publicationScope(repo.slug, assessment.disposition === 'duplicate' || assessment.disposition === 'already-fixed' ? [signal.issue, assessment.disposition, assessment.canonicalIssue ?? assessment.fixRef] : caseId);
     const dir = join(stateRoot, 'publisher');
     assertOwned(); await mkdir(dir, { recursive: true, mode: 0o700 });
     const name = join(dir, digest(scope));
@@ -191,7 +195,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
       for (let page = 1; page <= 100; page++) { const rows = await api(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`); requireThat(Array.isArray(rows), 'Invalid remote listing'); all.push(...rows); if (rows.length < 100) return all; }
       throw new Error('Remote reconciliation listing incomplete');
     };
-    const marker = `<!-- nightcrew:${digest(scope)} -->`;
+    const marker = publicationMarker(scope);
     // A found remote effect is reconciled, never re-dispatched; the label names the effect kind only.
     const effect = async (label: StepName, key: string, reconcile: () => Promise<unknown | undefined>, mutate: () => Promise<unknown>) => {
       const found = await reconcile();
@@ -254,7 +258,7 @@ export async function publish(config: Config, repo: RepoConfig, signal: Signal, 
     requireThat(!inside(worktree, stateRoot), 'Receipt directory cannot be in candidate checkout');
     const gitEnv: NodeJS.ProcessEnv = { PATH: env.PATH, SystemRoot: env.SystemRoot, HOME: dir, ...(beforeWrite ? { GIT_NO_REPLACE_OBJECTS: '1' } : {}), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
     const git = (args: string[], env = gitEnv) => command('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'core.fsmonitor=false', ...args], worktree, env);
-    const branch = `nightcrew/${principal.id}/${digest(scope).slice(0, 32)}`;
+    const branch = publicationBranch(scope, principal.id);
     const baseBranch = repo.defaultBranch ?? info.default_branch;
     requireThat(baseBranch === info.default_branch && baseBranch !== branch && typeof baseBranch === 'string' && /^[\w./-]+$/.test(baseBranch), 'Only configured default target base is supported');
     const remoteRef = async (ref: string): Promise<string | undefined> => {

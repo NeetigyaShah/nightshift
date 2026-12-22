@@ -39,8 +39,10 @@ const steps = new AsyncLocalStorage<Sink>();
 export function withSteps<T>(sink: Sink, work: () => Promise<T>) {
   return steps.run(sink, work);
 }
+/** Observation only: a full disk or a refused record must never abort work between a durable intent and its effect.
+ * The sink has already consumed a sequence number, so a lost record leaves a gap that the submission export refuses. */
 export function step(name: StepName, outcome: Outcome, issue?: number) {
-  steps.getStore()?.(name, outcome, issue);
+  try { steps.getStore()?.(name, outcome, issue); } catch { /* The gap is the evidence. */ }
 }
 
 /** Standalone commands retain private event files; never aggregate them into a timed submission. */
@@ -49,6 +51,7 @@ export async function loggedCommand<T>(directory: string, command: string, work:
   const parent = steps.getStore();
   let file: number | undefined, sequence = 0;
   const append: Sink = (name, outcome, number = issue) => stateIO(() => {
+    const index = sequence++;
     parent?.(name, outcome, number);
     const time = new Date().toISOString();
     if (file === undefined) {
@@ -56,15 +59,17 @@ export async function loggedCommand<T>(directory: string, command: string, work:
       mkdirSync(runLogDirectory(root), { mode: 0o700, recursive: true });
       file = openSync(join(runLogDirectory(root), `steps-${run}.jsonl`), 'wx', 0o600);
     }
-    appendFileSync(file, JSON.stringify({ time, run, sequence: sequence++, elapsedMs: Math.floor(performance.now() - origin),
+    appendFileSync(file, JSON.stringify({ time, run, sequence: index, elapsedMs: Math.floor(performance.now() - origin),
       command, name, outcome, issue: number }) + '\n');
   });
-  try {
-    const result = await withSteps(append, work);
-    if (file !== undefined) append('command', 'completed');
-    return result;
-  } catch (error) {
-    if (file !== undefined) append('command', 'failed');
-    throw error;
-  } finally { if (file !== undefined) closeSync(file); }
+  return withSteps(append, async () => {
+    try {
+      const result = await work();
+      if (file !== undefined) step('command', 'completed');
+      return result;
+    } catch (error) {
+      if (file !== undefined) step('command', 'failed');
+      throw error;
+    } finally { if (file !== undefined) closeSync(file); }
+  });
 }

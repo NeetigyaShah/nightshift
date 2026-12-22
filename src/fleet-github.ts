@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
 import { requestJson } from './issue-triage-http.ts';
+import { publicationBranch, publicationMarker, publicationScope } from './publisher.ts';
 import { pilotCaseId } from './store.ts';
 
 /**
@@ -15,7 +15,6 @@ const sha40 = /^[0-9a-f]{40}$/;
 const slugPattern = /^(?!\.{1,2}\/)(?!.*\/\.{1,2}$)[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const branchPattern = /^[\w.-]+(?:\/[\w.-]+)*$/;
 const botPattern = /^[A-Za-z0-9-]+\[bot\]$/;
-const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 function fail(reason: string): never { throw new Error(`fleet-github: ${reason}`); }
 const obj = (v: unknown, what: string): Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : fail(`malformed ${what}`);
@@ -56,9 +55,9 @@ export function fleetGitHub(env: NodeJS.ProcessEnv = process.env, fetcher: typeo
     if (bot.login !== botLogin || bot.type !== 'Bot' || !Number.isSafeInteger(bot.id)) fail('bot identity mismatch');
     const { defaultBranch, repo: slug } = await repository(repo);
     if (branch !== defaultBranch) fail('base branch is not the default branch');
-    const scope = JSON.stringify([repo, pilotCaseId(repo, issue)]);
+    const scope = publicationScope(repo, pilotCaseId(repo, issue));
     return { botLogin: botLogin!, bot, defaultBranch, slug,
-      expectedBranch: `nightcrew/${bot.id}/${digest(scope).slice(0, 32)}`, marker: `<!-- nightcrew:${digest(scope)} -->` };
+      expectedBranch: publicationBranch(scope, bot.id as number), marker: publicationMarker(scope) };
   }
 
   const client: FleetGitHub = {
