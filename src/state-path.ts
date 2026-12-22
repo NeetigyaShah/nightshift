@@ -77,9 +77,6 @@ function inspect(directory: string, privateState: boolean): void {
 export function operatorStateDirectory(selector: string, local = false): string {
   const parts = selector.split(/[\\/]/);
   if (parts.some(part => part.length > 64 || !/^[a-z\d]/i.test(part) || /[^a-z\d_-]/i.test(part) || windowsDevice(part) || part.toLowerCase() === 'runs')) unsafe();
-  // A local model invocation may choose a session ID, never a filesystem location
-  // or the state of a live publisher. Only a fixed-width digest crosses this boundary.
-  const names = local ? ['.local-triage', createHash('sha256').update(selector).digest('hex')] : parts;
   return stateIO(() => {
     const override = process.env.NIGHTCREW_STATE_ROOT;
     const root = absoluteDirectory(override ?? join(realpathSync.native(homedir()), '.nightcrew-state'));
@@ -87,11 +84,25 @@ export function operatorStateDirectory(selector: string, local = false): string 
     checkAncestors(root);
     if (override !== undefined && !lstatSync(root, { throwIfNoEntry: false })) unsafe();
     checkPrivate(root);
-    const directory = join(root, ...names);
+    // Local triage must not forward selector components into the path resolver.
+    // Keep the existing on-disk session ID and reject anything but a single hex segment.
+    if (local) {
+      const session = createHash('sha256').update(selector).digest('hex');
+      if (!/^[a-f0-9]{64}(?![\s\S])/u.test(session)) unsafe();
+      const parent = join(root, '.local-triage');
+      const directory = resolve(parent, session);
+      if (dirname(directory) !== parent) unsafe();
+      directoryChain(directory);
+      checkPrivate(parent);
+      checkPrivate(directory);
+      inspect(directory, true);
+      return directory;
+    }
+    const directory = join(root, ...parts);
     const child = relative(root, directory);
     if (!child || isAbsolute(child) || child === '..' || child.startsWith(`..${sep}`)) unsafe();
     let current = root;
-    for (const part of names) {
+    for (const part of parts) {
       current = join(current, part);
       directoryChain(current);
       checkPrivate(current);
