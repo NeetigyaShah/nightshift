@@ -1,5 +1,5 @@
 import { createPrivateKey, sign } from 'node:crypto';
-import { id, record, utc, type TriageConfig } from './issue-triage-config.ts';
+import { id, isActor, record, utc, type TriageConfig } from './issue-triage-config.ts';
 import { requestJson, TriageFault } from './issue-triage-http.ts';
 
 const origin = 'https://api.github.com';
@@ -8,21 +8,24 @@ const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('
 const denied = () => new TriageFault('app-identity-or-scope');
 type Token = { value: string; expires: number };
 
-export function createIssueGitHub(slug: string, settings: TriageConfig, pem: string | undefined, fetcher: typeof fetch = fetch) {
-  const key = (() => {
+export function createIssueGitHub(slug: string, settings: TriageConfig, credential: string | undefined, fetcher: typeof fetch = fetch) {
+  const { app, repositoryId } = settings;
+  const personal = app.auth === 'token' ? credential : undefined;
+  if (app.auth === 'token' && !/^github_pat_[A-Za-z0-9_]{20,500}$/.test(personal ?? '')) throw new TriageFault('fine-grained-token-unavailable');
+  const key = app.auth === 'token' ? undefined : (() => {
     try {
-      if (!pem || pem.length > 16_384) throw denied();
-      const result = createPrivateKey(pem);
+      if (!credential || credential.length > 16_384) throw denied();
+      const result = createPrivateKey(credential);
       if (result.asymmetricKeyType !== 'rsa' || (result.asymmetricKeyDetails?.modulusLength ?? 0) < 2048) throw denied();
       return result;
     } catch { throw new TriageFault('app-key-unavailable'); }
   })();
-  const { app, repositoryId } = settings;
   const prefix = `/repos/${slug}`;
   let readToken: Promise<Token> | undefined;
   let writeToken: Promise<Token> | undefined;
   let historyToken: Promise<Token> | undefined;
   function jwt() {
+    if (app.auth === 'token' || !key) throw denied();
     const t = Math.floor(Date.now() / 1000);
     const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iat: t - 60, exp: t + 480, iss: app.id })}`;
     return `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), key).toString('base64url')}`;
@@ -40,6 +43,8 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
   };
   async function mint(write: boolean, history = false): Promise<Token> {
     if (write && !settings.effects.labels && !settings.effects.reply) throw denied();
+    // A personal token cannot be narrowed here: the write gate above and the fixed repository prefix bound its use.
+    if (app.auth === 'token') return { value: personal!, expires: Infinity };
     const auth = jwt();
     const installation = record(await api(`/app/installations/${app.installationId}`, auth));
     const p = record(installation?.permissions);
@@ -81,7 +86,7 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
     catch (error) { if (historyToken === pending) historyToken = undefined; throw error; }
   }
   async function checkedHistoryAccess(): Promise<string> {
-    if (!id(repositoryId) || !id(app.id) || !id(app.installationId) ||
+    if (!id(repositoryId) || (app.auth !== 'token' && (!id(app.id) || !id(app.installationId))) ||
         !/^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i.test(slug) || ['.', '..'].includes(slug.split('/')[1]!)) throw denied();
     const auth = await historyAccess();
     if (!isRepo(await api(prefix, auth))) throw denied();
@@ -108,10 +113,13 @@ export function createIssueGitHub(slug: string, settings: TriageConfig, pem: str
   };
   return {
     async preflight(): Promise<void> {
+      if (app.auth === 'token') {
+        if (!isRepo(await read(prefix)) || !isActor(app, await read('/user'))) throw denied();
+        return;
+      }
       const identity = record(await api('/app', jwt()));
       if (!identity || id(identity.id) !== app.id || `${identity.slug}[bot]` !== app.botLogin || !isRepo(await read(prefix))) throw denied();
-      const bot = record(await read(`/users/${encodeURIComponent(app.botLogin)}`));
-      if (!bot || id(bot.id) !== app.botId || bot.login !== app.botLogin || bot.type !== 'Bot') throw denied();
+      if (!isActor(app, await read(`/users/${encodeURIComponent(app.botLogin)}`))) throw denied();
       if (settings.effects.labels || settings.effects.reply) await access(true);
     },
     issuePage: (since: string, page: number, perPage: number) => read(

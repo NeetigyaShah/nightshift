@@ -52,6 +52,18 @@ Example external config (replace every identity, pin, label and placeholder with
 3. First run with `effects` omitted or both flags false. Run `node src/cli.ts run --config PATH --once`, then `node src/cli.ts report --config PATH`. Expect a pinned decision and citation locators, but `writes-disabled` and no attempted effects. Missing App access, policy labels or worker proof is a preflight failure, not a successful dry run. Keep this first report to compare with later approved effects.
 4. After reviewing the read-only results and separately authorizing effects, enable only `triage.effects.labels` or `triage.effects.reply` as needed (reply also needs `policy.allowReply`). Keep legacy `publish` false. Maintain at least one existing hold label. Restart on the new config and inspect one issue's actual timeline. The report separates durable intent (the request may have reached GitHub) from independently confirmed state. An unconfirmed effect is held, not automatically resent; review the timeline before any manual action. Existing and unrelated human labels are never removed. A previously confirmed label is not re-added if removed, and a reply is limited to one per issue.
 
+### Personal token instead of an App
+
+For a repository you own, one fine-grained personal token can replace the Apps. Use this identity, omit `history.app`, and supply the token only as `GH_TOKEN`:
+
+```json
+"app": { "auth": "token", "botId": "YOUR_NUMERIC_USER_ID", "botLogin": "YOUR_LOGIN" }
+```
+
+Preflight requires the token's owner to match both values and the repository to match its ID. Classic tokens are refused. The token cannot be narrowed per request, so scope it to the one repository when you create it. Effects appear under your name. Your own issues are triaged normally; only comments carrying NightCrew's marker count as its own. `scripts/setup-linux.sh` writes this configuration.
+
+Title and body limits still apply: issues over 240 title or 4,000 body characters are skipped.
+
 Poll overlap is ten minutes with a thirty-second settling margin. Each poll verifies up to twelve pages of thirty items and commits the continuation and cases together. A full final page requires another poll to confirm the end. An unstable page defers intake; a shifted boundary rewinds the sweep without advancing the watermark. Keep polling with the same state directory. Do not advance `startAt` to skip a backlog. Provision `/usr/bin/git` on Linux (`C:\Program Files\Git\cmd\git.exe` for Windows tests) to verify pinned blob identities without writing objects.
 
 Revisions bind title, body, open/closed and lock state, not label/comment activity. GitHub has no atomic issue-content precondition on these POSTs. Compare receipts with the actual timeline; do not silently undo human changes. A definite GitHub rate-limit refusal respects the provider delay and rechecks state before a bounded retry. A disconnect or server error after intent is ambiguous: reconcile independently and hold unknown outcomes. The effect journal spans revisions and policy scopes in the same state directory.

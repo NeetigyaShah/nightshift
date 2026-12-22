@@ -11,7 +11,9 @@ import type { TriagePorts } from '../../src/issue-triage-runtime.ts';
 const fixturePem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
 const workerToken = 'fixture-worker-auth-only';
 const slug = 'fixture/triage', prefix = `/repos/${slug}`;
-const bot = { id: 77, login: 'fixture-app[bot]', type: 'Bot' };
+const appBot = { id: 77, login: 'fixture-app[bot]', type: 'Bot' };
+const owner = { id: 77, login: 'Fork-Owner', type: 'User' };
+const personalToken = `github_pat_${'x'.repeat(40)}`;
 const human = { id: 99, login: 'reporter', type: 'User' };
 const bug = 'The empty query branch rejects a valid default request.';
 const docs = 'The quickstart points readers at the obsolete settings filename.';
@@ -26,20 +28,22 @@ const proof = { protocol: 'nightcrew-issue-ask-v1', freshContext: true, noChecko
   providerOnlyEgress: true, privateEphemeralState: true, enforcedLimits: true };
 const claim = (value: string, quote: string, excerptId = 'E1') => ({ value, citations: [{ excerptId, quote }] });
 type Issue = ReturnType<typeof makeIssue>;
-function makeIssue(number: number, title: string, updated: string, isBot = false) {
+function makeIssue(number: number, title: string, updated: string, isBot = false, bot = appBot) {
   return { id: number + 100, number, html_url: `https://github.com/${slug}/issues/${number}`, title,
     body: 'PRIVATE_FIXTURE_BODY', state: 'open', locked: false, user: isBot ? bot : human, updated_at: updated,
     labels: [{ name: 'human: keep' }] };
 }
 
-export async function protocolFixture(options: { dry?: boolean; labels?: boolean; reply?: boolean } = {}) {
+export async function protocolFixture(options: { dry?: boolean; labels?: boolean; reply?: boolean; personal?: boolean } = {}) {
+  const bot = options.personal ? owner : appBot;
   const root = await mkdtemp(join(tmpdir(), 'nightcrew-issue-v1-fixture-'));
   const path = join(root, 'checkout'), stateDir = join(root, 'state'), file = join(root, 'config.json');
   await mkdir(path);
   const epoch = Date.now();
   let now = epoch;
   const updated = () => new Date(now).toISOString();
-  const settings: TriageConfig = { repositoryId: '42', app: { id: '11', installationId: '22', botId: '77', botLogin: bot.login },
+  const settings: TriageConfig = { repositoryId: '42', app: options.personal ? { auth: 'token', botId: '77', botLogin: bot.login } :
+      { id: '11', installationId: '22', botId: '77', botLogin: bot.login },
     startAt: new Date(epoch - 600_000).toISOString(), commit, evidence: [{ path: 'evidence.txt', startLine: 1, endLine: 4 }],
     policy: { version: 'fixture-v1', labels: { type: ['type: bug', 'type: docs'], area: [], priority: [], platform: [] }, holdLabels: ['triage: hold'], allowReply: true },
     worker: { origin: 'https://worker.example', route: 'fixture-route' }, effects: { labels: options.labels ?? !options.dry, reply: options.reply ?? !options.dry } };
@@ -49,11 +53,11 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
   const effects: { number: number; name: string }[] = [], mint: string[] = [], polls: string[] = [];
   const asks: { role: string; title: string }[] = [];
   const leases = new Map<string, { role: string; nonce: string }>();
-  const toggles: { duplicate?: boolean; capped?: boolean; rateOnce?: boolean; noProof?: boolean; hideComments?: boolean;
+  const toggles: { duplicate?: boolean; capped?: boolean; rateOnce?: boolean; noProof?: boolean; otherOwner?: boolean; hideComments?: boolean;
     rejectPost?: number; loseResponse?: boolean; corruptBlob?: boolean; ambiguousPost?: boolean;
     beforeIssueRead?: (row: Issue) => void | Promise<void> } = {};
   const issue = (number: number, title: string, isBot = false) => {
-    const row = makeIssue(number, title, updated(), isBot);
+    const row = makeIssue(number, title, updated(), isBot, bot);
     rows.set(number, row);
     return row;
   };
@@ -100,6 +104,10 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
           structured_output: response, metadata: 'PRIVATE_WORKER_STDOUT' }) });
     }
     assert.equal(url.origin, 'https://api.github.com');
+    if (options.personal) {
+      assert.equal(auth, `Bearer ${personalToken}`);
+      if (route === '/user') return reply(toggles.otherOwner ? { ...owner, id: 78 } : owner);
+    }
     if (route === '/app' || route.startsWith('/app/installations/')) {
       assert.match(auth ?? '', /^Bearer ey/);
       if (route === '/app') return reply({ id: 11, slug: 'fixture-app' });
@@ -110,9 +118,9 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
       mint.push(data.permissions.issues);
       return reply({ token: `fixture-app-${data.permissions.issues}`, expires_at: new Date(Date.now() + 240_000).toISOString(), permissions: { metadata: 'read', ...data.permissions } });
     }
-    assert.match(auth ?? '', /^Bearer fixture-app-(read|write)$/);
+    if (!options.personal) assert.match(auth ?? '', /^Bearer fixture-app-(read|write)$/);
     if (route === '/installation/repositories') return reply({ total_count: 1, repositories: [repository] });
-    assert.equal(auth, req?.method === 'POST' ? 'Bearer fixture-app-write' : 'Bearer fixture-app-read');
+    if (!options.personal) assert.equal(auth, req?.method === 'POST' ? 'Bearer fixture-app-write' : 'Bearer fixture-app-read');
     if (route === prefix) return reply(repository);
     if (decodeURIComponent(route) === `/users/${bot.login}`) return reply(bot);
     if (route === `${prefix}/labels`) return reply(policyNames.map(name => ({ name })));
@@ -147,9 +155,9 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
     return reply(comment);
   };
   const ports: TriagePorts = { fetch, fixtureState: true, now: () => now,
-    env: { NIGHTCREW_TRIAGE_APP_KEY: fixturePem, NIGHTCREW_TRIAGE_WORKER_TOKEN: workerToken } };
+    env: { ...(options.personal ? { GH_TOKEN: personalToken } : { NIGHTCREW_TRIAGE_APP_KEY: fixturePem }), NIGHTCREW_TRIAGE_WORKER_TOKEN: workerToken } };
   const write = () => writeFile(file, JSON.stringify(config));
-  return { issue, rows, stateDir, settings, config, effects, mint, polls, asks, comments, toggles, write, updated,
+  return { issue, rows, stateDir, settings, config, effects, mint, polls, asks, comments, toggles, write, updated, ports,
     advance: (ms: number) => { now += ms; },
     async run(afterDispatch?: TriagePorts['afterDispatch']) { await write(); await main(['run', '--config', file, '--once'], { triagePorts: { ...ports, afterDispatch } }); },
     async report(): Promise<ReturnType<TriageJournal['report']>> {

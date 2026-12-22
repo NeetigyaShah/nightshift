@@ -11,6 +11,7 @@ import type { SonarCaseEvidence } from './sonar-case-admission.ts';
 import { assertPilotBinding } from './repair.ts';
 import { trustedStateDirectory } from './state-path.ts';
 import { Store } from './store.ts';
+import { step } from './workflow-log.ts';
 import type { Config, RepoConfig, Signal } from './types.ts';
 
 // The executable never supplies fixture ports. Even tests use the real guarded publisher.
@@ -77,22 +78,25 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
   options: { assertConfig: () => Promise<void>; fixture?: PilotPublicationFixture; preapprovedPatch?: true }): Promise<Outcome> {
   try {
     const selected = scope(pilotConfig, config, pins);
-    if (!selected) return blocked('invalid-scope-or-pins');
+    if (!selected) { step('pilot-publication-scope', 'blocked'); return blocked('invalid-scope-or-pins'); }
     const { pilot, pilotRepo, repo, project } = selected;
+    step('pilot-publication-scope', 'confirmed', pilot.issue);
     const read = () => readPilotPublication(config.stateDir, pilot, project);
     const { approval, publication } = read();
     if (!approval || approval.repair.base !== pins.base || approval.repair.sha !== pins.candidate ||
-        publication === null) return blocked('approval-unavailable');
+        publication === null) { step('pilot-publication-approval', 'blocked', pilot.issue); return blocked('approval-unavailable'); }
+    step('pilot-publication-approval', 'confirmed', pilot.issue);
 
     const store = new Store(config.stateDir);
     try {
       const readLink = () => linkedRemediation(store, config, pilot, pins.base);
       const link = readLink();
-      if (options.preapprovedPatch && !link) return blocked('approval-unavailable');
+      if (options.preapprovedPatch && !link) { step('pilot-publication-approval', 'blocked', pilot.issue); return blocked('approval-unavailable'); }
       const publisher = digest(link ? [config, link] : config);
-      if (publication && publication.publisher !== publisher) return blocked('authority-changed');
+      if (publication && publication.publisher !== publisher) { step('pilot-publication-authority', 'blocked', pilot.issue); return blocked('authority-changed'); }
       const lease = store.claim(`${repo.slug.toLowerCase()}:issue:${pilot.issue}`, approval.caseId, leaseMs);
-      if (!lease) return blocked('case-busy');
+      if (!lease) { step('pilot-publication-lease', 'blocked', pilot.issue); return blocked('case-busy'); }
+      step('pilot-publication-lease', 'confirmed', pilot.issue);
       let alive = true;
       const timer = setInterval(() => { try { lease.renew(); } catch { alive = false; } }, leaseMs / 3);
       const assertOwned = () => {
@@ -108,7 +112,7 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
         }
         assertOwned();
       };
-      let vetoed = false;
+      let vetoed = false, authorityConfirmed = false;
       const beforeWrite = async () => {
         try {
           assertSnapshot();
@@ -121,7 +125,9 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
             await confirmLinkedCase(link, reader, pilot.issue, store.signal(approval.caseId).id);
           }
           assertSnapshot();
-        } catch { vetoed = true; throw new Error('Pilot publication authority changed or could not be revalidated'); }
+          // The publisher repeats this check before every write; trace only the first confirmation.
+          if (!authorityConfirmed) { authorityConfirmed = true; step('pilot-publication-authority', 'confirmed', pilot.issue); }
+        } catch { vetoed = true; step('pilot-publication-authority', 'blocked', pilot.issue); throw new Error('Pilot publication authority changed or could not be revalidated'); }
       };
       const record = (status: PilotPublicationReceipt['status'], pullRequest?: number) => {
         assertSnapshot();
@@ -129,10 +135,12 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
           ...(pullRequest === undefined ? {} : { pullRequest }) };
         store.save(approval.caseId, pilotPublicationStage, next);
         saved = next;
+        step('pilot-publication-receipt', status === 'pending' ? 'started' : status === 'published' ? 'completed' : status === 'waiting' ? 'waiting' : 'blocked', pilot.issue);
       };
       try {
         await beforeWrite();
         if (saved?.status === 'published' && saved.pullRequest) {
+          step('pilot-publication-receipt', 'skipped', pilot.issue);
           return { status: 'published', base: pins.base, candidate: pins.candidate, pullRequest: saved.pullRequest };
         }
         if (!saved) {
@@ -169,8 +177,10 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
         }
         // The policy permits a path itself or descendants; the publisher spells
         // subtree rules with a trailing slash and intersects them with its own allowlist.
+        step('pilot-publication-publisher', 'started', pilot.issue);
         const result = await publish(config, repo, signal, { ...assessment, allowedPaths: assessment.allowedPaths.flatMap(path => [path, `${path}/`]) },
           approval.caseId, assertOwned, approval.repair, verification, ports, beforeWrite);
+        step('pilot-publication-publisher', result.status === 'published' ? 'completed' : result.status === 'waiting' ? 'waiting' : 'blocked', pilot.issue);
         if (result.status === 'published') {
           const prefix = `https://github.com/${repo.slug}/pull/`;
           const number = result.url?.startsWith(prefix) ? result.url.slice(prefix.length) : '';
@@ -186,8 +196,8 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
         }
         record('blocked');
         return blocked(vetoed ? 'authority-changed' : 'publisher-blocked');
-      } catch { return blocked(vetoed ? 'authority-changed' : 'handoff-unavailable'); }
+      } catch { if (!vetoed) step('pilot-publication-handoff', 'failed', pilot.issue); return blocked(vetoed ? 'authority-changed' : 'handoff-unavailable'); }
       finally { clearInterval(timer); lease.release(); }
     } finally { store.close(); }
-  } catch { return blocked('handoff-unavailable'); }
+  } catch { step('pilot-publication-handoff', 'failed'); return blocked('handoff-unavailable'); }
 }

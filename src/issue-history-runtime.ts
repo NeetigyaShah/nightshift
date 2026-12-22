@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { hashTriage, type TriageConfig, type TriageHistoryConfig } from './issue-triage-config.ts';
+import { hashTriage, triageCredential, type TriageConfig, type TriageHistoryConfig } from './issue-triage-config.ts';
 import { historyBinding, type Case, type CaseHistory, type HistoryState, type TriageJournal } from './issue-triage-journal.ts';
 import { createHistoryIndex, HistoryIndexError, type HistoryIndexProgress } from './issue-history-index.ts';
 import { createHistorySource, HistorySourceError } from './issue-history-source.ts';
+import { step } from './workflow-log.ts';
 
 const budgetMs = 8_000;
 const refreshMs = 5 * 60_000;
@@ -90,12 +91,16 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
       for (const row of journal.historyPending(binding, state.completed, maxQueries)) {
         if (performance.now() >= deadline) break;
         fence.assert();
-        journal.saveCaseHistory(row, binding, state.completed, find(reader, journal, row, config, state.completed));
+        step('history-lookup', 'started', row.number);
+        const found = find(reader, journal, row, config, state.completed);
+        journal.saveCaseHistory(row, binding, state.completed, found);
+        step('history-lookup', found.outcome === 'unavailable' ? 'blocked' : 'completed', row.number);
       }
     };
     const complete = (progress: HistoryIndexProgress, reader: Index) => {
       save({ ...observed(progress), status: 'complete', reason: 'traversal-committed', completed: progress.position.generation,
         due: now() + refreshMs, failures: 0, reconciles: 0 });
+      step('history-index', 'completed');
       query(reader);
     };
     try {
@@ -110,8 +115,9 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
       if (previous && previous.binding !== binding) return; // Do not rebind an existing mirror to another App silently.
       state = previous?.state ?? state;
       if (state.due === held) return;
-      const pem = env.NIGHTCREW_HISTORY_APP_KEY;
-      if (!pem || pem.trim() === env.NIGHTCREW_TRIAGE_APP_KEY?.trim()) {
+      const credential = triageCredential(triage.app, env, true);
+      if (!credential) {
+        step('history-index', 'blocked');
         if (state.reason !== 'history-app-unavailable') save({ status: 'not-ready', reason: 'history-app-unavailable', due: 0 });
         return;
       }
@@ -122,9 +128,10 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
         try {
           source = createHistorySource({ db, slug: config.repositorySlug,
             settings: { ...triage, app: { ...triage.app, ...config.app }, effects: { labels: false, reply: false } },
-            pem, fetcher: fetchWithinSlice, now });
+            credential, fetcher: fetchWithinSlice, now });
         } catch (error) {
           if (!(error instanceof HistorySourceError) || error.code !== 'invalid-source') throw error;
+          step('history-index', 'blocked');
           save({ status: 'not-ready', reason: 'history-app-unavailable', due: 0 });
           return;
         }
@@ -137,6 +144,7 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
       }
       p = index.progress();
       if (!previous && p.status !== 'unstarted') {
+        step('history-index', 'blocked');
         save({ status: 'not-ready', reason: 'history-generation-mismatch', due: held });
         return;
       }
@@ -145,11 +153,13 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
         sourceProgress.position.snapshot === p.position.snapshot;
       const ready = p.status === 'ready' || p.status === 'ready-empty';
       if (ready && (!aligned || sourceProgress?.position.phase !== 'delivery' || !p.watermark)) {
+        step('history-index', 'blocked');
         save({ ...observed(p), status: 'not-ready', reason: 'history-generation-mismatch', due: held });
         return;
       }
       // A crash after terminal applyPage, but before the journal update, is recovered from the index receipt.
       if (ready && aligned && state.completed < p.position.generation) {
+        step('history-index', 'resumed');
         complete(p, index);
         return;
       }
@@ -158,35 +168,40 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
         return;
       }
       if (p.status === 'unstarted') {
+        step('history-index', 'started');
         save({ status: 'partial', reason: 'backfill-starting' });
         p = index.start({ expected: p.position, snapshot: randomUUID(), mode: 'backfill' });
       } else if (ready && p.watermark) {
+        step('history-index', 'started');
         save({ status: 'partial', reason: 'refresh-starting' });
         p = index.start({ expected: p.position, snapshot: randomUUID(), mode: 'refresh', fromWatermark: p.watermark });
       } else if (aligned && sourceProgress?.position.phase === 'shifted') {
         if (state.reconciles >= maxReconciles) {
+          step('history-index', 'blocked');
           save({ status: 'partial', reason: 'history-reconcile-limit', due: held });
           return;
         }
+        step('history-index', 'started');
         save({ status: 'partial', reason: 'reconcile-starting', reconciles: state.reconciles + 1 });
         p = index.start({ expected: p.position, snapshot: randomUUID(), mode: 'reconcile' });
-      }
+      } else step('history-index', 'resumed');
       const existing = source.progress();
       const stage = existing && existing.position.generation === p.position.generation && existing.position.snapshot === p.position.snapshot
         ? existing : source.begin(p);
       save({ ...observed(p), status: 'partial', reason: 'traversal-in-progress', staged: stage.staged });
-      if (performance.now() >= deadline) return;
+      if (performance.now() >= deadline) { step('history-index', 'waiting'); return; }
       fence.assert();
       if (stage.position.phase === 'delivery') {
         const page = source.indexPage(p);
         fence.assert();
         p = index.applyPage(page);
         if (page.complete && (p.status === 'ready' || p.status === 'ready-empty')) complete(p, index);
-        else save(observed(p));
+        else { save(observed(p)); step('history-index', 'waiting'); }
       } else {
         const next = await source.advance(stage.position);
         fence.assert();
         save({ staged: next.staged, failures: 0 });
+        step('history-index', 'waiting');
       }
       if (performance.now() < deadline) source.prune();
     } catch (error) {
@@ -196,6 +211,7 @@ export function createHistoryRuntime({ journal, triage, config, fence, env, now,
         'invalid-page': 'history-page-refused', 'snapshot-conflict': 'history-version-conflict', 'stale-generation': 'history-generation-mismatch',
         'stale-position': 'history-generation-mismatch',
       };
+      step('history-index', code === 'remote-backoff' ? 'waiting' : code && code !== 'invalid-page' ? 'blocked' : 'failed');
       const failures = Math.min(6, state.failures + 1);
       const retry = Math.max(error instanceof HistorySourceError ? error.retryAfterMs ?? 0 : 0, Math.min(300_000, 5_000 * 2 ** failures));
       try {

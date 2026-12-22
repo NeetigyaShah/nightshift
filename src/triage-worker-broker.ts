@@ -12,7 +12,7 @@ export async function boundedJson(req: IncomingMessage, max: number): Promise<un
 }
 
 export type Gateway = { url: URL; model: string; token?: string };
-const optionalFields = ['stream', 'stream_options', 'response_format', 'temperature', 'top_p', 'max_tokens', 'max_completion_tokens', 'reasoning_effort'];
+const optionalFields = ['n', 'stream', 'stream_options', 'response_format', 'temperature', 'top_p', 'max_tokens', 'max_completion_tokens', 'reasoning_effort'];
 
 export async function openBroker(path: string, gateway: Gateway, signal: AbortSignal, maxRequests: number) {
   const lifetime = new AbortController();
@@ -22,13 +22,19 @@ export async function openBroker(path: string, gateway: Gateway, signal: AbortSi
     const downstream = new AbortController();
     res.on('close', () => downstream.abort());
     try {
+      // Tirion looks up its model before asking. Answer from the fixed route; nothing goes upstream.
+      if (req.method === 'GET' && req.url === '/v1/models' && !shutdown.aborted) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ object: 'list', data: [{ id: gateway.model, object: 'model', created: 0, owned_by: 'gateway' }] }));
+        return;
+      }
       if (req.method !== 'POST' || req.url !== '/v1/chat/completions' || shutdown.aborted || ++requests > maxRequests) throw new Error();
       const input = await boundedJson(req, 512 * 1024) as Record<string, unknown>;
       if (!input || input.model !== gateway.model || !Array.isArray(input.messages) || input.messages.length > 32 ||
           !input.messages.every(m => m && ['system', 'developer', 'user', 'assistant'].includes(m.role) &&
             (typeof m.content === 'string' || (Array.isArray(m.content) && m.content.every((p: unknown) =>
               !!p && typeof p === 'object' && 'type' in p && p.type === 'text' && 'text' in p && typeof p.text === 'string')))) ||
-          Object.keys(input).some(key => !['model', 'messages', ...optionalFields].includes(key)) ||
+          ('n' in input && input.n !== 1) || Object.keys(input).some(key => !['model', 'messages', ...optionalFields].includes(key)) ||
           ['max_tokens', 'max_completion_tokens'].some(key => key in input &&
             (typeof input[key] !== 'number' || !Number.isInteger(input[key]) || Number(input[key]) < 1 || Number(input[key]) > 4096))) throw new Error();
       const body = { ...input, model: gateway.model, messages: input.messages.map(m => ({ role: m.role,

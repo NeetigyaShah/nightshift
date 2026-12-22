@@ -39,7 +39,9 @@ function fixture(t: TestContext) {
     started.child.stdin?.end(stdin);
     const { stdout } = await started;
     assert.ok(!stdout.includes(privateText));
-    return JSON.parse(stdout);
+    const { time, ...result } = JSON.parse(stdout);
+    assert.equal(new Date(time).toISOString(), time);
+    return result;
   };
   const action = (verb: string, file: string, ...args: string[]) => invoke(['pilot-handoff', verb, '--config', file, ...args]);
   const approve = (path = file, sha = base, scenario = 'empty-list-count') =>

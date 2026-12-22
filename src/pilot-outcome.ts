@@ -318,7 +318,7 @@ function readSnapshot(directory: string, pilot: Pilot, project: string | undefin
       return { approval, publication, report: { ...heading, ...projected.report,
         ...(publicationHandoff ? { publicationHandoff } : {}), recovery: row.resumed === 1 ? 'resume-recorded' : 'no-resume-recorded' } };
     } catch (error) {
-      if (error instanceof InvalidReceipt) return { approval: undefined, publication: undefined, report: { ...identity, outcome: 'inconsistent-receipts' } };
+      if (error instanceof InvalidReceipt) return { approval: undefined, publication: null, report: { ...identity, outcome: 'inconsistent-receipts' } };
       throw error;
     } finally { db.close(); }
   });

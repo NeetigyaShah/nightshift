@@ -79,7 +79,7 @@ export type HistorySourcePosition = Readonly<{
 }>;
 export type HistorySourceProgress = Readonly<{ position: HistorySourcePosition; staged: number }>;
 export type HistorySourceOptions = Readonly<{
-  db: DatabaseSync; slug: string; settings: TriageConfig; pem: string | undefined; fetcher?: typeof fetch; now?: () => number;
+  db: DatabaseSync; slug: string; settings: TriageConfig; credential: string | undefined; fetcher?: typeof fetch; now?: () => number;
 }>;
 type State = { repo_id: string; slug: string; generation: number; snapshot: string; mode: Mode;
   phase: Phase; page: number; ceiling: number; lower_bound: number | null; prior_watermark: string | null; staged: number; markers: number };
@@ -145,12 +145,12 @@ const nextPhase = { 'issues-scan': 'pulls-scan', 'pulls-scan': 'issues-verify', 
   'pulls-verify': 'delivery' } as const;
 
 /** Repo-bound source. Only the authorized Store connection and injected App transport are used; no index mutation here. */
-export function createHistorySource({ db, slug, settings, pem, fetcher, now = Date.now }: HistorySourceOptions) {
+export function createHistorySource({ db, slug, settings, credential, fetcher, now = Date.now }: HistorySourceOptions) {
   if (!id(settings?.repositoryId) || typeof slug !== 'string' || !/^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/iu.test(slug) ||
       ['.', '..'].includes(slug.split('/')[1]!)) return fail('invalid-source');
   const scope = { id: settings.repositoryId, slug: slug.toLowerCase() };
   const github = (() => {
-    try { return createIssueGitHub(slug, { ...settings, app: { ...settings.app }, effects: { labels: false, reply: false } }, pem, fetcher); }
+    try { return createIssueGitHub(slug, { ...settings, app: { ...settings.app }, effects: { labels: false, reply: false } }, credential, fetcher); }
     catch { return fail('invalid-source'); }
   })();
   transaction(db, true, () => db.exec(schema));

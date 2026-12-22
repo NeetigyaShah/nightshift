@@ -7,6 +7,7 @@ import { linkedPilotInspection } from './sonar-pilot-inspection.ts';
 import type { Finding } from './sonar-remediation-evidence.ts';
 import { Store } from './store.ts';
 import type { Config } from './types.ts';
+import { step } from './workflow-log.ts';
 
 export type SonarIntakePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; fixtureState?: boolean;
   caseEvidence?: SonarCaseEvidence };
@@ -243,30 +244,61 @@ export function sonarIntakeReport(config: Config) {
   finally { store.close(); }
 }
 
+type IntakeStep = 'sonar-intake-preflight' | 'sonar-intake-inventory-page' | 'sonar-intake-coverage' | 'sonar-intake-selection' |
+  'sonar-intake-exact-finding-check';
+// Faults that need a different input, not a retry.
+const blockedFaults = ['snapshot-changed', 'baseline-sha-mismatch', 'selected-finding-changed', 'selected-finding-missing',
+  'authentication-unavailable'];
+
 async function tick(store: Store, scope: Scope, ports: SonarIntakePorts, config: Config): Promise<void> {
   const saved = store.sonarIntake<Report>(scope.key);
-  if (saved?.report.terminal) return;
+  if (saved?.report.terminal) { step('sonar-intake-terminal', 'skipped'); return; }
   let state = saved?.checkpoint ? restore({ ...scope.identity, analysisId: saved.report.identity.analysisId }, saved.checkpoint) : undefined;
-  if (state?.retryAt != null && state.retryAt > Date.now()) return;
+  if (state?.retryAt != null && state.retryAt > Date.now()) { step('sonar-intake-retry-backoff', 'waiting'); return; }
+  if (state?.status === 'collecting' && state.nextPage !== null) step('sonar-intake-inventory-page', 'resumed');
+  else if (state?.status === 'confirming') step('sonar-intake-coverage', 'resumed');
   let excluded: readonly Excluded[] | undefined;
+  // One recorded step per executed phase. A waiting retry is reported only when the stored state will actually back off.
+  const traced = async <T>(name: IntakeStep, run: () => Promise<T>, finish: (v: T) => 'completed' | 'blocked' = () => 'completed'): Promise<T> => {
+    step(name, 'started');
+    try { const v = await run(); step(name, finish(v)); return v; } catch (err) {
+      step(name, !(err instanceof Fault) ? 'failed' : state && (err.status === 429 || err.status >= 500) ? 'waiting'
+        : blockedFaults.includes(err.message) ? 'blocked' : 'failed');
+      throw err;
+    }
+  };
   const save = (reason: string, selected?: Finding, terminal = false, refusal?: CaseLinkRefusal) => {
     store.saveSonarIntake(scope.key, saved?.generation, state ? JSON.stringify(state) : null,
       report(scope, state, reason, selected, terminal, null, refusal, excluded));
   };
   const sonar = client(scope, ports);
   try {
-    if (state?.status === 'held') { save(state.reason, undefined, true); return; }
-    const before = await sonar.latest();
-    state ??= begin(before);
-    if (state.anchor?.analysisId !== before.analysisId) throw new Fault('snapshot-changed');
+    if (state?.status === 'held') { step('sonar-intake-preflight', 'blocked'); save(state.reason, undefined, true); return; }
+    const { before, begun } = await traced('sonar-intake-preflight', async () => {
+      const before = await sonar.latest();
+      const begun = state ?? begin(before);
+      if (begun.anchor?.analysisId !== before.analysisId) throw new Fault('snapshot-changed');
+      return { before, begun };
+    });
+    state = begun;
     if (state.nextPage !== null) {
-      const page = await sonar.issues(before, state.nextPage);
-      state = advance(state, { kind: 'page', before, page, after: await sonar.latest() }, Date.now());
-      save(state.reason, undefined, state.status === 'held');
+      const index = state.nextPage, current = state;
+      await traced('sonar-intake-inventory-page', async () => {
+        const page = await sonar.issues(before, index);
+        const next = advance(current, { kind: 'page', before, page, after: await sonar.latest() }, Date.now());
+        // save() persists the enclosing state, so advance it before saving.
+        state = next;
+        save(next.reason, undefined, next.status === 'held');
+        return next;
+      }, next => next.status === 'held' ? 'blocked' : 'completed');
       return;
     }
-    const complete = advance(state, { kind: 'confirm', current: before }, Date.now());
+    const complete = await traced('sonar-intake-coverage', async () => advance(state!, { kind: 'confirm', current: before }, Date.now()),
+      s => s.status === 'complete' ? 'completed' : 'blocked');
+    const covered = complete.status === 'complete';
+    if (covered) step('sonar-intake-selection', 'started'); else step('sonar-intake-selection', 'skipped');
     const selection = selectSonarFinding(complete, before, { rules: [scope.rule], impacts: eligibleImpacts, paths: [scope.path] });
+    if (covered) step('sonar-intake-selection', selection.status === 'held' ? 'blocked' : 'completed');
     if (selection.status === 'held') { save(selection.reason); return; }
     const selected = selection.selected;
     excluded = selection.excluded;
@@ -280,7 +312,7 @@ async function tick(store: Store, scope: Scope, ports: SonarIntakePorts, config:
           throw new Fault('selected-finding-changed');
         }
       };
-      await recheckFinding();
+      await traced('sonar-intake-exact-finding-check', recheckFinding);
       // Only a fixture run may inject evidence, and it never falls back to the production reader.
       const evidence = ports.fixtureState === true ? ports.caseEvidence : productionCaseEvidence(config);
       if (saved && evidence) {
@@ -294,6 +326,7 @@ async function tick(store: Store, scope: Scope, ports: SonarIntakePorts, config:
           (link, refusal) => report(scope, complete, handoffMissing, selected, false, link, refusal, excluded));
         return;
       }
+      step('sonar-case-admission', 'skipped');
     }
     state = complete;
     save(selected ? handoffMissing : 'no-eligible-finding', selected ?? undefined);

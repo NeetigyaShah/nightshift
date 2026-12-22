@@ -76,7 +76,7 @@ function fixture(issues: Row[], pulls: Row[] = [], historyGrant = true) {
   };
   return { reads, mints, fetcher, setNow(value: number) { now = value; },
     onPage(fn?: typeof beforePage) { beforePage = fn; },
-    source(db: DatabaseSync) { return createHistorySource({ db, slug: scope.slug, settings, pem, fetcher, now: () => now }); } };
+    source(db: DatabaseSync) { return createHistorySource({ db, slug: scope.slug, settings, credential: pem, fetcher, now: () => now }); } };
 }
 
 type Source = ReturnType<typeof createHistorySource>;

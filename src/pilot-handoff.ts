@@ -4,6 +4,7 @@ import { AgentWorkflowRunner, OmegaRuntime, ToolRegistry, defineWorkflow, inputS
   type AgentWorkflowCheckpoint } from '@future-agi/omega-core';
 import { pilotCaseId, Store } from './store.ts';
 import { countCase, fingerprintTirionReturn, returnProtocol, returnSchema } from './pilot-tirion-receipt.ts';
+import { step } from './workflow-log.ts';
 import type { Config, Pilot } from './types.ts';
 
 // A human selects this one ordinary behavior. No prompt, paths, executable or tool
@@ -93,6 +94,7 @@ function newRunner() {
 async function approve(db: DatabaseSync, p: Pilot, r: Extract<Request, { kind: 'approve' }>) {
   const handoff = identity(p, r.base, r.baseline);
   if (!read(db, p)) {
+    step('handoff-approval', 'started', p.issue);
     const run = await newRunner().run(graph, { input: { handoff } });
     const cp = run.checkpoints.at(-1);
     if (run.status !== 'waiting' || cp?.phase !== 'waiting') throw new Error('Omega did not park this handoff');
@@ -100,7 +102,8 @@ async function approve(db: DatabaseSync, p: Pilot, r: Extract<Request, { kind: '
     // parked checkpoint together; concurrent approvers cannot replace one another.
     db.prepare(`INSERT OR IGNORE INTO manual_tirion_handoff_v1(case_id,handoff,base,baseline,status,checkpoint)
       VALUES(?,?,?,?,'awaiting-tirion',?)`).run(pilotCaseId(p.repo, p.issue), handoff, r.base, r.baseline, JSON.stringify(cp));
-  }
+    step('handoff-approval', 'waiting', p.issue);
+  } else step('handoff-approval', 'skipped', p.issue);
   const row = read(db, p);
   if (!row || row.handoff !== handoff) throw new Error('A different approval already owns this pilot case');
   if (row.status === 'withdrawn') throw new Error('This handoff was withdrawn');
@@ -111,6 +114,7 @@ async function record(db: DatabaseSync, p: Pilot, row: Row, r: Extract<Request, 
   const artifact = await fingerprintTirionReturn(r.result, r);
   if (row.baseline === artifact) throw new Error('Tirion return does not match this baseline');
   if (row.status === 'awaiting-tirion') {
+    step('handoff-return', 'started', p.issue);
     const result = { candidate: r.candidate, artifact, receipt: 'matching-result-json-imported' };
     const run = await newRunner().resume(graph, { input: { handoff: row.handoff }, metadata: { workflowResumes: { [returned]: result } } },
       { checkpoint: checkpoint(row) });
@@ -121,7 +125,8 @@ async function record(db: DatabaseSync, p: Pilot, row: Row, r: Extract<Request, 
     db.prepare(`UPDATE manual_tirion_handoff_v1 SET status='awaiting-independent-review',candidate=?,artifact=?,checkpoint=?
       WHERE case_id=? AND handoff=? AND status='awaiting-tirion'`).run(r.candidate, artifact, JSON.stringify(cp),
         pilotCaseId(p.repo, p.issue), row.handoff);
-  }
+    step('handoff-return', 'completed', p.issue);
+  } else step('handoff-return', 'skipped', p.issue);
   const saved = read(db, p);
   if (saved?.status === 'withdrawn') throw new Error('This handoff was withdrawn');
   if (saved?.status !== 'awaiting-independent-review' || saved.candidate !== r.candidate || saved.artifact !== artifact)
@@ -133,6 +138,7 @@ export async function applyManualHandoff(config: Config, request: Request) {
   if (!pilot || config.triage || config.publish !== false) throw new Error('Handoff requires an operator-selected, non-publishing pilot');
   validateRequest(request);
   const store = new Store(config.stateDir), db = store.db;
+  const label = request.kind === 'approve' ? 'handoff-approval' : request.kind === 'record' ? 'handoff-return' : 'handoff-withdrawal';
   try {
     db.exec(`CREATE TABLE IF NOT EXISTS manual_tirion_handoff_v1(
       case_id TEXT PRIMARY KEY, handoff TEXT NOT NULL, base TEXT NOT NULL, baseline TEXT NOT NULL, status TEXT NOT NULL,
@@ -141,11 +147,13 @@ export async function applyManualHandoff(config: Config, request: Request) {
     const row = read(db, pilot);
     if (!row || row.handoff !== request.handoff) throw new Error('No matching human approval for this pilot case');
     if (request.kind === 'withdraw') {
-      db.prepare(`UPDATE manual_tirion_handoff_v1 SET status='withdrawn',checkpoint=NULL,candidate=NULL,artifact=NULL
-        WHERE case_id=? AND handoff=? AND status!='withdrawn'`).run(pilotCaseId(pilot.repo, pilot.issue), row.handoff);
+      const changed = db.prepare(`UPDATE manual_tirion_handoff_v1 SET status='withdrawn',checkpoint=NULL,candidate=NULL,artifact=NULL
+        WHERE case_id=? AND handoff=? AND status!='withdrawn'`).run(pilotCaseId(pilot.repo, pilot.issue), row.handoff).changes;
+      step('handoff-withdrawal', changed ? 'completed' : 'skipped', pilot.issue);
       return describe(read(db, pilot)!, pilot);
     }
     if (row.status === 'withdrawn') throw new Error('This handoff was withdrawn');
     return await record(db, pilot, row, request);
-  } finally { store.close(); }
+  } catch (error) { step(label, 'failed', pilot.issue); throw error; }
+  finally { store.close(); }
 }

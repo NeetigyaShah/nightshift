@@ -1,6 +1,6 @@
 # NightCrew · start here
 
-**Active release: [#4 — Sonar remediation](https://github.com/NeetigyaShah/nightshift/issues/4).** #20–22 merged into main. #5 covers the authorized end-to-end campaign. #6–9 remain queued.
+**Active release: [#5 — Acceptance A](https://github.com/NeetigyaShah/nightshift/issues/5), readiness only.** #1–#4 are merged into main. The timed run, restart drill and live target are still open. #6–9 remain queued. Commands that do work (`run`, `case-run`, `case-shift`, `fleet-shift`, `pilot-publish`, `pilot-handoff`, `local-triage`) record a [timestamped step log](../README.md#timestamped-work-log); read-only reports do not.
 
 Run one bounded tick with `node src/cli.ts case-run`. Provision `triage.json`, `pilot.json` and `sonar.json` in the private `serial-config` directory under `NIGHTCREW_STATE_ROOT` (default `~/.nightcrew-state`). CLI path overrides are refused. Use three separate no-write configs with the same state name, checkout and repository. Pin the triage commit to the Sonar baseline and use history review `report`. Repeat until the issue has a supported bug decision, complete canonical history and independently reviewed finding. Duplicate, ambiguous and stale inputs hold. Do not switch a bound case to standalone pilot mode.
 
@@ -14,9 +14,15 @@ Run `node src/cli.ts case-shift` with no arguments. Before starting, provision b
 
 The Sonar intake report shows the linked pilot’s publication status and PR number when recorded. A published case no longer reports a missing approval. This is a read-only view of the receipt, not permission for another publication.
 
+**Issue #5 readiness, not qualification.** [Fleet mode](../README.md#bounded-fleet) runs pinned cases concurrently and retains each slot through human PR disposition. Use one operator state root per installation. Review each NightCrew PR revision with `node scripts/review-pr.ts NUMBER EXPECTED_HEAD_SHA` (needs a read-only `GH_TOKEN`); the read-only check distinguishes GitHub conflict status from approvals, unresolved discussion, check results and a missing Sonar gate. It cannot replace an independent review or the Sonar evidence.
+
+The operator designated `NeetigyaShah/prettier`, their fork of `prettier/prettier` (MIT), as the target. Issues are copied into the fork; never run against upstream. [One setup command](../README.md#quick-start-on-a-new-machine) prepares triage with a personal token. Verified live and read-only from Windows: token identity, repository, labels and pinned evidence. Setup created the missing labels in the fork. Not yet done: any real model run, live issue effects or repairs. Repairs still need the Vortex proof verifier, a Sonar project for the fork and approved policies.
+
+The setup script passes twice in a row on a hosted Ubuntu 24.04 runner with real Tirion 0.6.0, rootless Podman and a fake model ([`Linux setup`](../.github/workflows/linux-setup.yml)); WSL itself is untested. Running the real tools exposed faults that fixtures had hidden: unsupported JSON Schema keywords, a refused `/v1/models` lookup, a refused `n` field, an undocumented `wire_api`, two wrong Podman field names and a user namespace without a mapping. The repair worker shares these fixes but has not itself been run live. Run `test/tirion-contract.test.ts` with `NIGHTCREW_TIRION` set to an absolute Tirion path before changing any of these. A protected Linux deployment, scoped credentials, independent restart drill, timed mixed run and redacted evidence are still required. The scheduler is an OMP-assisted change, not proof of Tirion usage or a qualifying shift.
+
 New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
-NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.
+NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers.
 
 ## Five-minute handoff
 

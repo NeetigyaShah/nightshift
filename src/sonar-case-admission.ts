@@ -3,6 +3,7 @@ import { assessSonarIssueLink, type AdmissionDecision, type AdmissionSnapshot, t
 import { pilotPublicationStage } from './pilot-outcome.ts';
 import { pilotCaseId, type Store } from './store.ts';
 import type { Signal } from './types.ts';
+import { step } from './workflow-log.ts';
 
 type Sources = Readonly<{ issueSourceRef: string; findingSourceRef: string }>;
 type FindingPin = Readonly<{ repository: string; base: string; instance: string; project: string;
@@ -52,25 +53,40 @@ async function readEvidence<T>(read: () => Promise<T>): Promise<T | undefined> {
 
 export async function reviewSonarCase(store: Store, pin: FindingPin, evidence: SonarCaseEvidence,
   recheckFinding: () => Promise<void>): Promise<Refusal | Reviewed> {
+  step('sonar-case-read', 'started');
   const target = await readEvidence(() => evidence.readCase(structuredClone(pin)));
-  if (!target) return { reason: 'evidence-unavailable' };
-  if (target.repository !== pin.repository || target.base !== pin.base) return { reason: 'snapshot-changed' };
+  if (!target || target.repository !== pin.repository || target.base !== pin.base) {
+    step('sonar-case-read', 'blocked');
+    return { reason: target ? 'snapshot-changed' : 'evidence-unavailable' };
+  }
+  step('sonar-case-read', 'completed');
+  step('sonar-case-canonical-check', 'started');
   const caseFingerprint = pilotFingerprint(store, target);
-  if (!caseFingerprint) return { reason: 'canonical-case-unverified' };
+  if (!caseFingerprint) { step('sonar-case-canonical-check', 'blocked'); return { reason: 'canonical-case-unverified' }; }
+  // The pilot row matched, so the issue number is verified from here on.
+  const issue = target.issueNumber;
+  step('sonar-case-canonical-check', 'completed', issue);
 
   const expected = snapshot(target, pin);
   const sources = { issueSourceRef: target.issueSourceRef, findingSourceRef: pin.sourceRef };
+  step('sonar-case-cause-review', 'started', issue);
   const review = await readEvidence(() => evidence.reviewSameCause(structuredClone(expected), { ...sources }));
-  if (!review) return { reason: 'evidence-unavailable' };
+  if (!review) { step('sonar-case-cause-review', 'blocked', issue); return { reason: 'evidence-unavailable' }; }
+  step('sonar-case-cause-review', 'completed', issue);
   // Recheck Sonar after the review, then re-read the current case from the independent reader.
-  await recheckFinding();
+  step('sonar-case-refresh', 'started', issue);
+  try { await recheckFinding(); } catch (error) { step('sonar-case-refresh', 'failed', issue); throw error; }
   const current = await readEvidence(() => evidence.readCase(structuredClone(pin)));
-  if (!current) return { reason: 'evidence-unavailable' };
+  if (!current) { step('sonar-case-refresh', 'blocked', issue); return { reason: 'evidence-unavailable' }; }
+  step('sonar-case-refresh', 'completed', issue);
+  step('sonar-case-admission', 'started', issue);
+  const refuse = (reason: CaseLinkRefusal): Refusal => { step('sonar-case-admission', 'blocked', issue); return { reason }; };
   const decision = assessSonarIssueLink(expected, snapshot(current, pin), review, 'same-case');
-  if (decision.status !== 'link-eligible') return { reason: decision.reason };
-  if (current.issueNumber !== target.issueNumber || current.caseSignalId !== target.caseSignalId) return { reason: 'snapshot-changed' };
+  if (decision.status !== 'link-eligible') return refuse(decision.reason);
+  if (current.issueNumber !== target.issueNumber || current.caseSignalId !== target.caseSignalId) return refuse('snapshot-changed');
   if (current.issueSourceRef !== sources.issueSourceRef || review.issueSourceRef !== sources.issueSourceRef ||
-      review.findingSourceRef !== sources.findingSourceRef) return { reason: 'source-ref-mismatch' };
+      review.findingSourceRef !== sources.findingSourceRef) return refuse('source-ref-mismatch');
+  step('sonar-case-admission', 'completed', issue);
   return { pin, target, caseFingerprint, receipt: decision.receipt };
 }
 
@@ -92,10 +108,13 @@ export function saveSonarCaseLink(store: Store, scope: string, generation: numbe
   reviewed: Reviewed, report: (link: CaseLink | null, refusal: CaseLinkRefusal | null) => unknown): void {
   const { pin, target, caseFingerprint, receipt } = reviewed;
   const db = store.db;
+  const issue = target.issueNumber;
+  step('sonar-case-link', 'started', issue);
   db.exec('BEGIN IMMEDIATE');
   try {
     if (db.prepare('SELECT generation FROM sonar_intake WHERE scope=?').get(scope)?.generation !== generation) {
       db.exec('ROLLBACK');
+      step('sonar-case-link', 'skipped', issue);
       return;
     }
     let link: CaseLink | null = null;
@@ -137,5 +156,6 @@ export function saveSonarCaseLink(store: Store, scope: string, generation: numbe
     }
     const saved = store.saveSonarIntake(scope, generation, checkpoint, report(link, refusal));
     db.exec(saved ? 'COMMIT' : 'ROLLBACK');
-  } catch (error) { db.exec('ROLLBACK'); throw error; }
+    step('sonar-case-link', !saved ? 'skipped' : link ? 'completed' : 'blocked', issue);
+  } catch (error) { db.exec('ROLLBACK'); step('sonar-case-link', 'failed', issue); throw error; }
 }

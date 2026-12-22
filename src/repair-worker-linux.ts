@@ -111,7 +111,7 @@ export function buildEdits(output: unknown, scope: string[]): Edit[] {
 
 const verdictSchema = { type: 'object', additionalProperties: false, properties: {
   disposition: { enum: ['repair', 'duplicate', 'already-fixed', 'report-only'] }, reason: { type: 'string' }, rootCause: { type: 'string' },
-  evidence: { type: 'array', items: { type: 'string' }, minItems: 1 }, canonicalIssue: { type: 'integer', minimum: 1 },
+  evidence: { type: 'array', items: { type: 'string' } }, canonicalIssue: { type: 'integer' },
   fixRef: { type: 'string' }, approved: { type: 'boolean' }, axes: { type: 'array', items: { type: 'string' } },
 }, required: ['disposition', 'reason', 'rootCause', 'evidence'] };
 const editSchema = { type: 'object', additionalProperties: false, required: ['edits'], properties: { edits: { type: 'array', items: {
@@ -343,7 +343,7 @@ async function createRuntime(raw: Obj, command: Command) {
   if (await realpath(mounts) !== mounts || !st.isFile() || st.uid !== process.getuid() || (st.mode & 0o022) || st.size !== 0) throw Error('Injected mounts must be disabled');
   const env = { HOME: home, XDG_RUNTIME_DIR: runtime, PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' };
   const run: Invoke = (args, timeout, stdin) => command('/usr/bin/podman', ['--remote=false', ...args], '/', stdin, timeout, env);
-  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupVersion}} {{.Host.Security.SeccompEnabled}}'], 5000);
+  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SECCOMPEnabled}}'], 5000);
   if (info.code !== 0 || info.stdout.trim() !== 'true v2 true' || (await run(['image', 'exists', image], 3000)).code !== 0) {
     throw Error('Rootless local Podman, cgroup v2, seccomp and pinned image required');
   }
@@ -381,7 +381,7 @@ async function createRuntime(raw: Obj, command: Command) {
       const schema = role === 'preflight' ? nonceSchema : role === 'build' ? editSchema : verdictSchema;
       const created = await run(['create', '--name', name, '--label', label, '--pull=never', '--interactive', '--init',
         '--read-only', '--read-only-tmpfs=false', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--network=none',
-        '--userns=private', '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private', '--user=0:0',
+        '--uidmap=0:0:1', '--gidmap=0:0:1', '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private', '--user=0:0',
         '--pids-limit=64', '--memory=512m', '--memory-swap=512m', '--cpu-period=100000', '--cpu-quota=100000', '--shm-size=16m',
         '--timeout=110', '--log-driver=none', '--http-proxy=false', '--unsetenv-all', '--no-hosts', '--image-volume=ignore',
         '--tmpfs=/run/nightcrew-repair:rw,nosuid,nodev,noexec,size=48m,mode=0700,uid=0,gid=0', '--hooks-dir=' + hooks,

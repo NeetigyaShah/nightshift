@@ -10,6 +10,8 @@ export type IssueView = {
   number: number; url: string; revision: string; updatedAt: string; title: string; body: string;
   state: 'open' | 'closed'; locked: boolean; labels: string[]; bot: boolean;
 };
+// Fixed path: a writable PATH entry must not be able to substitute git.
+export const trustedGit = process.platform === 'win32' ? 'C:\\Program Files\\Git\\cmd\\git.exe' : '/usr/bin/git';
 export const overlapMs = 10 * 60_000;
 export const settlingMs = 30_000;
 const controls = /[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
@@ -30,7 +32,8 @@ export function decodeIssue(raw: unknown, slug: string, config: TriageConfig): I
   const title = value.title, body = value.body ?? '';
   return { number: value.number, url: value.html_url, updatedAt, title, body, state: value.state, locked: value.locked,
     revision: hashTriage([config.repositoryId, value.number, value.id, title, body, value.state, value.locked]),
-    labels: labels as string[], bot: id(author.id) === config.app.botId || author.type === 'Bot' };
+    // A token owner also files real issues, so only their App bot counterpart is excluded by identity.
+    labels: labels as string[], bot: (config.app.auth !== 'token' && id(author.id) === config.app.botId) || author.type === 'Bot' };
 }
 
 export function freezeIssue(issue: IssueView, slug: string, config: TriageConfig, excerpts: Excerpt[]): IssueTriagePacket | null {
@@ -85,8 +88,7 @@ export async function readPinnedExcerpts(remote: Pick<IssueGitHub, 'git'>, setti
           blob.content.length > 100_000 || !/^[A-Za-z0-9+/=\r\n]+$/.test(blob.content)) throw bad();
       const bytes = Buffer.from(blob.content, 'base64');
       // Use Git's own object format and collision checks, never a security digest or a checkout's filters.
-      const git = process.platform === 'win32' ? 'C:\\Program Files\\Git\\cmd\\git.exe' : '/usr/bin/git';
-      const objectId = spawnSync(git, ['hash-object', '--no-filters', '--stdin'], {
+      const objectId = spawnSync(trustedGit, ['hash-object', '--no-filters', '--stdin'], {
         input: bytes, encoding: 'utf8', timeout: 5_000, cwd: tmpdir(),
         env: { SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: '1',
           GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_CEILING_DIRECTORIES: tmpdir() },

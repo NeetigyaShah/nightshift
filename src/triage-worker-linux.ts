@@ -62,7 +62,7 @@ export async function createLinuxRunner(settings: { imageId: string; scratch: st
   if (!(await stat('/sys/fs/cgroup/cgroup.controllers')).isFile()) throw new Error('Cgroup v2 required');
   const env = { HOME, XDG_RUNTIME_DIR, PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' };
   const run = (args: string[], timeout: number, signal?: AbortSignal, stdin?: string) => cli(env, ['--remote=false', ...args], timeout, signal, stdin);
-  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupVersion}} {{.Host.Security.SeccompEnabled}}'], 5000);
+  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SECCOMPEnabled}}'], 5000);
   if (info.code !== 0 || info.stdout.trim() !== 'true v2 true' || (await run(['image', 'exists', imageId], 3000)).code !== 0) {
     throw new Error('Rootless local Podman with cgroup v2, seccomp and pinned image required');
   }
@@ -96,7 +96,7 @@ export async function createLinuxRunner(settings: { imageId: string; scratch: st
       // Create has no workload; the independent Podman timeout bounds it after start even if the server dies.
       const made = await run(['create', '--name', name, '--label', label, '--pull=never', '--interactive', '--init',
         '--read-only', '--read-only-tmpfs=false', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-        '--network=none', '--userns=private', '--pid=private', '--ipc=private', '--uts=private', '--user=0:0',
+        '--network=none', '--uidmap=0:0:1', '--gidmap=0:0:1', '--pid=private', '--ipc=private', '--uts=private', '--user=0:0',
         '--pids-limit=64', '--memory=512m', '--memory-swap=512m', '--cpus=1', '--timeout=50', '--log-driver=none',
         '--http-proxy=false', '--unsetenv-all', '--no-hosts', '--image-volume=ignore', '--workdir=/work',
         '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777',

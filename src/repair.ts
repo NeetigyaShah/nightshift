@@ -40,8 +40,8 @@ const WRITE_TOOLS = [...READ_TOOLS, 'apply_patch', 'write_file'];
 const VERDICT_SCHEMA = JSON.stringify({ type: 'object', additionalProperties: false,
   properties: { disposition: { enum: ['repair', 'duplicate', 'already-fixed', 'report-only'] },
     reason: { type: 'string' }, rootCause: { type: 'string' },
-    evidence: { type: 'array', items: { type: 'string' }, minItems: 1 },
-    canonicalIssue: { type: 'integer', minimum: 1 }, fixRef: { type: 'string', pattern: '^[a-f0-9]{40}$' },
+    evidence: { type: 'array', items: { type: 'string' } },
+    canonicalIssue: { type: 'integer' }, fixRef: { type: 'string' },
     approved: { type: 'boolean' }, axes: { type: 'array', items: { type: 'string' } } },
   required: ['disposition', 'reason', 'rootCause', 'evidence'] });
 function object(x: unknown): Record<string, unknown> {

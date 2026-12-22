@@ -7,8 +7,9 @@ import { spawn } from 'node:child_process';
 import { discover, history } from './discovery.ts';
 import { assess, preflightPilot, repair, verify } from './repair.ts';
 import { admittedBaseline, observation, pilotDisposition, pilotEvidenceRef, pilotEvidenceText, pilotScenario, pilotVerificationEvidence, pilotVersion, pilotWorkflow, repairRounds, type PilotAssessment, type PilotVerification } from './pilot.ts';
-import { publish } from './publisher.ts';
+import { publish, publishingActor } from './publisher.ts';
 import { Store, pilotCaseId } from './store.ts';
+import { step, type StepName } from './workflow-log.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { buildCaseContext, type CaseContext } from './case-history.ts';
 import { runIssueTriage, type TriagePorts } from './issue-triage-runtime.ts';
@@ -21,6 +22,16 @@ export type Services = Omit<typeof defaultServices, 'preflightPilot'> & {
   preflightPilot: (config: Config, repo: RepoConfig) => Promise<unknown>;
 };
 const visibility = 120_000;
+// Durable output names map to fixed trace names; repair attempts share one name and are told apart by order.
+function stageStep(name: string): StepName {
+  if (name === 'history') return 'case-history';
+  if (name === 'assessment') return 'case-assessment';
+  if (name === 'repair') return 'case-repair';
+  if (name === 'verification') return 'case-verification';
+  if (name === 'publication') return 'case-handover';
+  if (name.startsWith('repair-')) return 'case-repair-attempt';
+  return 'case-verification-attempt';
+}
 async function vortexStatus(file: string, target: string, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const fail = () => reject(new Error('Trusted Vortex status unavailable or invalid'));
@@ -55,9 +66,10 @@ async function vortexStatus(file: string, target: string, env: NodeJS.ProcessEnv
 export async function readiness(config: Config): Promise<void> {
   if (!config.publish) return;
   if (!config.tirion || !isAbsolute(config.tirion) || !config.scan || !isAbsolute(config.scan.file) || !config.sonarUrl || !config.repos.length || config.repos.some(repo => !repo.sonarProject || !isAbsolute(repo.path))) throw new Error('Publishing requires absolute trusted worker/scanner and a bound Sonar project for every repository');
-  for (const key of ['GH_TOKEN', 'NIGHTCREW_GITHUB_BOT_LOGIN', 'SONAR_TOKEN']) {
-    if (!process.env[key]?.trim() || /[\r\n]/.test(process.env[key]!)) throw new Error('Publishing credentials and bot login must be pre-provisioned');
+  for (const key of ['GH_TOKEN', 'SONAR_TOKEN']) {
+    if (!process.env[key]?.trim() || /[\r\n]/.test(process.env[key]!)) throw new Error('Publishing credentials and login must be pre-provisioned');
   }
+  if (!publishingActor(process.env)) throw new Error('Publishing credentials and login must be pre-provisioned');
   const sonar = new URL(config.sonarUrl);
   if (sonar.protocol !== 'https:' || sonar.username || sonar.password || sonar.search || sonar.hash) throw new Error('Trusted HTTPS Sonar URL required');
   const worker = await realpath(config.tirion);
@@ -143,12 +155,18 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     };
     const timer = setInterval(() => { try { ownership!.renew(); canonical?.renew(); } catch { /* assertOwned fails closed before writes. */ } }, visibility / 3);
     const stage = async <T>(name: string, fn: () => Promise<T>, validate: (value: T) => T = value => value): Promise<T> => {
+      const label = stageStep(name);
       const previous = store.output<T>(id, name);
-      if (previous !== undefined) return validate(previous);
+      if (previous !== undefined) { step(label, 'resumed', signal.issue); return validate(previous); }
       assertOwned();
-      const result = validate(await fn());
-      assertOwned();
-      store.save(id, name, result);
+      step(label, 'started', signal.issue);
+      let result: T;
+      try {
+        result = validate(await fn());
+        assertOwned();
+        store.save(id, name, result);
+      } catch (error) { step(label, 'failed', signal.issue); throw error; }
+      step(label, 'completed', signal.issue);
       return result;
     };
     const acquireCanonical = (value: Assessment) => {
@@ -188,7 +206,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
       repair: async () => {
         const a = assessment(store.output<Assessment>(id, 'assessment')!);
         acquireCanonical(a);
-        if (a.disposition !== 'repair') return { skipped: true };
+        if (a.disposition !== 'repair') { step('case-repair', 'skipped', signal.issue); return { skipped: true }; }
         return stage('repair', async () => {
           // repair owns the durable broker journal and proves reconciliation before resuming.
           assertOwned();
@@ -201,7 +219,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
       },
       verify: async () => {
         const a = assessment(store.output<Assessment>(id, 'assessment')!);
-        if (a.disposition !== 'repair') return { skipped: true };
+        if (a.disposition !== 'repair') { step('case-verification', 'skipped', signal.issue); return { skipped: true }; }
         return stage('verification', () => services.verify(config, repo, caseSignal(), a, store.output<Repair>(id, 'repair')!), value => {
           if (!value || typeof value.passed !== 'boolean' || typeof value.reason !== 'string' || !Array.isArray(value.evidence)) throw new Error('Invalid verification');
           return value;
@@ -216,9 +234,12 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         else {
           assertOwned();
           store.save(id, 'publish-intent', { time: new Date().toISOString() });
-          result = await services.publish(config, repo, signal, a, id, assertOwned, store.output<Repair>(id, 'repair'), v);
+          step('case-publication', 'started', signal.issue);
+          try { result = await services.publish(config, repo, signal, a, id, assertOwned, store.output<Repair>(id, 'repair'), v); }
+          catch (error) { step('case-publication', 'failed', signal.issue); throw error; }
         }
         if (!result || !['published', 'recorded', 'blocked', 'waiting'].includes(result.status) || typeof result.reason !== 'string') throw new Error('Invalid publish output');
+        step('case-publication', result.status === 'blocked' ? 'blocked' : result.status === 'waiting' ? 'waiting' : 'completed', signal.issue);
         assertOwned();
         store.save(id, 'publication', result);
         store.settle(id, result.status === 'waiting', 60_000, generation);
@@ -331,7 +352,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     }
     try {
       // Preserve previously recorded legacy cases and checkpoints on their original graph.
-      if (!pilot && store.output<PublishResult>(id, 'publication')?.status === 'waiting') { await stages.publish!(); return; }
+      if (!pilot && store.output<PublishResult>(id, 'publication')?.status === 'waiting') { step('case-publication', 'resumed', signal.issue); await stages.publish!(); return; }
       const tools = new ToolRegistry();
       const activeStages = pilot ? pilotStages : stages;
       for (const [name, execute] of Object.entries(activeStages)) tools.register(tool({ name, description: `Execute durable ${name} phase`, inputSchema: {}, execute: async () => JSON.parse(JSON.stringify(await execute())) as JsonValue }));
@@ -360,6 +381,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         pilotContractBound = true;
         if (checkpoint) store.log('pilot.recovery', { phase: checkpoint.phase, superstep: checkpoint.superstep }, id);
       }
+      if (checkpoint) step('case-checkpoint', checkpoint.phase === 'finished' ? 'skipped' : 'resumed', signal.issue);
       const input = { caseId: id };
       const result = pilot && checkpoint?.phase === 'finished' ? undefined : checkpoint && checkpoint.phase !== 'finished'
         ? await runner.resume(workflow, { input }, { checkpoint })
@@ -385,6 +407,7 @@ export async function run(config: Config, options: { once?: boolean; services?: 
         if (pilot) {
           const disposition = pilotHandover('Pilot workflow or evidence validation failed; review its checkpoint and worker capability');
           store.save(id, 'publication', disposition);
+          step('case-handover', 'blocked', signal.issue);
           store.settle(id, false, 60_000, generation);
           store.log('case.finished', disposition, id);
         } else if (store.output(id, 'repair-intent') && !store.output(id, 'repair')) {
@@ -427,13 +450,15 @@ export async function run(config: Config, options: { once?: boolean; services?: 
     do {
       for (const repo of pilotRepo ? [pilotRepo] : config.repos) {
         try {
+          step('case-discovery', 'started', pilot?.issue);
           const result = await services.discover(config, repo);
+          step('case-discovery', 'completed', pilot?.issue);
           for (const error of result.errors) store.log('source.error', { repo: repo.slug, ...error });
           for (const signal of result.signals) {
             if (signal.repo.toLowerCase() !== repo.slug.toLowerCase() || !accept(signal)) { store.log('source.rejected', { repo: repo.slug, reason: 'Outside authorized case scope' }); continue; }
             store.inbox(signal, !!pilot);
           }
-        } catch (error) { store.log('source.error', { repo: repo.slug, message: error instanceof Error ? error.message : String(error) }); }
+        } catch (error) { step('case-discovery', 'failed', pilot?.issue); store.log('source.error', { repo: repo.slug, message: error instanceof Error ? error.message : String(error) }); }
       }
       await handoff();
       await Promise.all(Array.from({ length: config.concurrency ?? 2 }, async () => { while (await consume()) { /* Independent case workers. */ } }));

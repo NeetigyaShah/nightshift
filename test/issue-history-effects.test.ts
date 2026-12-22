@@ -107,7 +107,7 @@ function fixture() {
     effect: (effect: string) => journal.effect(config.repositoryId, 2, effect),
     run: (overrides: Partial<Pick<Parameters<typeof publishHistory>[1], 'afterDispatch' | 'assertPolicy' | 'assertOwned'>> = {}) =>
       publishHistory(finding, { journal, row: journal.case(key)!, remote, config, slug, now, assertOwned: () => {}, ...overrides }),
-    history: () => createIssueGitHub(slug, { ...config, app: { ...config.app, id: '31', installationId: '32' },
+    history: () => createIssueGitHub(slug, { ...config, app: { id: '31', installationId: '32', botId: config.app.botId, botLogin: config.app.botLogin },
       effects: { reply: false, labels: false } }, pem, fetcher),
     restart() { journal.close(); journal = new TriageJournal(directory, scope, true); },
     close() { journal.close(); rmSync(directory, { recursive: true, force: true }); },
