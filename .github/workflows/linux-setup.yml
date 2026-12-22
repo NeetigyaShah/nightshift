@@ -45,7 +45,8 @@ jobs:
           clean image exists "$image"
           clean ps --all --quiet --no-trunc
           podman images --no-trunc --all; ls -la ~/.config/containers
-          for map in "--userns=private --uidmap=0:0:65536 --gidmap=0:0:65536" "--uidmap=0:0:1 --gidmap=0:0:1" "--userns=auto" "--userns=host" ""; do
+          set +e
+          for map in "--uidmap=0:0:65536 --gidmap=0:0:65536" "--uidmap=0:0:1 --gidmap=0:0:1" "--userns=auto" "--userns=host" ""; do
             for turn in 1 2; do echo "== [$map] $turn"; start=$(date +%s%N)
               clean create --name probe --read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges --network=none $map --pid=private --ipc=private --uts=private --user=0:0 --memory=512m --memory-swap=512m --cpus=1 --pids-limit=64 --init --tmpfs=/home/ask:rw,nosuid,nodev,noexec,size=32m,mode=0700 -v /run/user/$UID/nc-ask:/broker:ro,Z --entrypoint=/usr/local/bin/node "$image" -e 'const f=require("fs");console.log(f.readFileSync("/proc/self/uid_map","utf8"),f.readlinkSync("/proc/self/ns/user"),process.getuid());f.writeFileSync("/home/ask/x","1");console.log(f.statSync("/broker").uid,f.readdirSync("/broker"))' 2>&1 | tail -2
               echo "create ms $(( ($(date +%s%N)-start)/1000000 ))"; clean start --attach probe 2>&1; clean inspect --format '{{.HostConfig.UsernsMode}} {{json .HostConfig.IDMappings}}' probe; clean rm --force probe >/dev/null
