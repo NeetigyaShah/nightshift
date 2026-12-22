@@ -343,7 +343,7 @@ async function createRuntime(raw: Obj, command: Command) {
   if (await realpath(mounts) !== mounts || !st.isFile() || st.uid !== process.getuid() || (st.mode & 0o022) || st.size !== 0) throw Error('Injected mounts must be disabled');
   const env = { HOME: home, XDG_RUNTIME_DIR: runtime, PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' };
   const run: Invoke = (args, timeout, stdin) => command('/usr/bin/podman', ['--remote=false', ...args], '/', stdin, timeout, env);
-  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SeccompEnabled}}'], 5000);
+  const info = await run(['info', '--format', '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SECCOMPEnabled}}'], 5000);
   if (info.code !== 0 || info.stdout.trim() !== 'true v2 true' || (await run(['image', 'exists', image], 3000)).code !== 0) {
     throw Error('Rootless local Podman, cgroup v2, seccomp and pinned image required');
   }

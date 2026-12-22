@@ -23,6 +23,11 @@ jobs:
           printf '[Service]\nEnvironment=NODE_EXTRA_CA_CERTS=%s\n' "$home/tls.crt" > ~/.config/systemd/user/nightcrew-worker.service.d/fake-model.conf
           echo fixture-model-key > /tmp/model-key
           nohup node test/fixtures/fake-model.mjs "$home/tls.key" "$home/tls.crt" > /tmp/fake-model.log 2>&1 &
+      - name: Show container errors (fixture data only)
+        run: |
+          sed -i -e "s/err += chunk.length;/process.stderr.write(chunk); err += chunk.length;/" \
+            -e "s/      return result.code === 0 \&\& broker.used()/      process.stderr.write(JSON.stringify({ ...result, used: broker.used() }) + '\\\\n');\n&/" src/triage-worker-linux.ts
+          grep -c process.stderr.write src/triage-worker-linux.ts
       - name: Run setup
         run: bash scripts/setup-linux.sh --worker-only --model-url https://localhost:9443/v1/chat/completions --model fixture/model --model-key-file /tmp/model-key
       - name: Run setup again
@@ -36,7 +41,7 @@ jobs:
           cat /sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers || true
           image=$(sed -n 's/^TRIAGE_IMAGE_ID=//p' ~/.config/nightcrew/worker.env)
           clean() { env -i HOME="$HOME" XDG_RUNTIME_DIR=/run/user/$UID PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/podman --remote=false "$@"; echo "exit $?"; }
-          clean info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SeccompEnabled}}'
+          clean info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.Security.SECCOMPEnabled}}'
           clean image exists "$image"
           clean ps --all --quiet --no-trunc
           podman images --no-trunc --all; ls -la ~/.config/containers
