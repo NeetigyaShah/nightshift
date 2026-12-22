@@ -9,6 +9,7 @@ import { localTriage } from './local-triage.ts';
 import { run } from './crew.ts';
 import { readCaseHistory } from './case-history.ts';
 import { runSerialCase } from './serial-case.ts';
+import { fleetCommand } from './fleet-runtime.ts';
 import { hashTriage, validateTriageConfig } from './issue-triage-config.ts';
 import { TriageFault } from './issue-triage-http.ts';
 import { triageReport, type TriagePorts } from './issue-triage-runtime.ts';
@@ -122,6 +123,12 @@ async function pilotPublish(flags: string[], fixture?: PilotPublicationFixture) 
 export async function main(args = process.argv.slice(2), options: { triagePorts?: TriagePorts; sonarIntakePorts?: SonarIntakePorts; pilotPublicationFixture?: PilotPublicationFixture; print?: (line: string) => void } = {}): Promise<void> {
   const print = options.print ?? console.log;
   const [action, ...flags] = args;
+  if (action === 'fleet-shift' || action === 'fleet-report') {
+    if (flags.length) throw new Error(`Usage: ${action} (no path arguments)`);
+    const report = await fleetCommand(action === 'fleet-report', loadConfig, event => print(redact(event)));
+    print(redact({ time: new Date().toISOString(), event: 'fleet.report', ...report }));
+    return;
+  }
   if (action === 'case-run' || action === 'case-shift') {
     if (flags.length) throw new Error(`Usage: ${action} (no path arguments)`);
     const unattended = action === 'case-shift';

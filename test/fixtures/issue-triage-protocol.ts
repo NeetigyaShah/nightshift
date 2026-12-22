@@ -149,7 +149,7 @@ export async function protocolFixture(options: { dry?: boolean; labels?: boolean
   const ports: TriagePorts = { fetch, fixtureState: true, now: () => now,
     env: { NIGHTCREW_TRIAGE_APP_KEY: fixturePem, NIGHTCREW_TRIAGE_WORKER_TOKEN: workerToken } };
   const write = () => writeFile(file, JSON.stringify(config));
-  return { issue, rows, stateDir, settings, config, effects, mint, polls, asks, comments, toggles, write, updated,
+  return { issue, rows, stateDir, settings, config, effects, mint, polls, asks, comments, toggles, write, updated, ports,
     advance: (ms: number) => { now += ms; },
     async run(afterDispatch?: TriagePorts['afterDispatch']) { await write(); await main(['run', '--config', file, '--once'], { triagePorts: { ...ports, afterDispatch } }); },
     async report(): Promise<ReturnType<TriageJournal['report']>> {

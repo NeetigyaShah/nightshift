@@ -14,6 +14,10 @@ Run `node src/cli.ts case-shift` with no arguments. Before starting, provision b
 
 The Sonar intake report shows the linked pilot’s publication status and PR number when recorded. A published case no longer reports a missing approval. This is a read-only view of the receipt, not permission for another publication.
 
+**Issue #5 readiness, not qualification.** [Fleet mode](../README.md#bounded-fleet) runs pinned cases concurrently and retains each slot through human PR disposition. Use one operator state root per installation. Review each NightCrew PR revision with `node scripts/review-pr.ts NUMBER EXPECTED_HEAD_SHA`; the read-only check distinguishes GitHub conflict status from approvals, unresolved discussion and check results. It cannot replace an independent review or the Sonar evidence.
+
+The operator has deferred live execution. `prettier/prettier` (MIT, 1,144 open issues at selection) is a candidate source only. Do not run against upstream. No target or workload permission follows from an issue count. A protected Linux deployment, scoped credentials, independent restart drill, timed mixed run and redacted evidence are still required. The scheduler is an OMP-assisted change, not proof of Tirion usage or a qualifying shift.
+
 New here? Read the [glossary](glossary.md). Before planning, write a [slice contract](slice-contract.md). Read [Issue #1](retro-issue-1.md) for trust boundaries and Sonar triage, and [Issue #2](retro-issue-2.md) for stacked PRs, restart safety and the Issue #3 handoff.
 
 NightCrew is the submission. The target is a separate real repository we control or have permission to use. A personal app or licensed fork is valid. No employer code, data or access. No unattended activity against upstream maintainers. No target has been designated yet.

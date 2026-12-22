@@ -36,7 +36,33 @@ export function admission(journal: TriageJournal, triage: NonNullable<Config['tr
   return { id, revision: row.revision, commit: packet.commit, decision: hashTriage(decision), history: hashTriage(history) };
 }
 
-type Plans = { triage: Config; pilot: Config; sonar: Config; publisher?: Config };
+// Conclusive, reviewed non-action for the exact live issue. Retryable preflight, provider and history waits are not terminal.
+const stopAbstentions: Record<string, true> = { 'insufficient-evidence': true, 'unconfirmed-classification': true, 'no-supported-recommendations': true };
+export function conclusiveNonAction(journal: TriageJournal, triage: NonNullable<Config['triage']>, issue: IssueView): string | undefined {
+  if (issue.bot) return;
+  if (issue.state === 'closed') return 'issue-closed';
+  if (issue.labels.some(label => triage.policy.holdLabels.some(hold => hold.toLowerCase() === label.toLowerCase()))) return 'maintainer-hold';
+  if (issue.locked) return 'issue-locked';
+  const row = journal.case(hashTriage([journal.scope, issue.number, issue.revision]));
+  if (!row || row.state !== 'done' || !journal.latestCase(row)) return;
+  if (!row.packet) return row.reason === 'unsafe-or-oversize-input' ? row.reason : undefined;
+  const packet = journal.packet(row), decision = journal.reviewed(row);
+  if (!packet || !decision || packet.repository.id !== triage.repositoryId || packet.issue.revision !== issue.revision ||
+      packet.issue.number !== issue.number || packet.commit !== triage.commit) return;
+  if (decision.abstention) return stopAbstentions[decision.abstention] && row.reason === decision.abstention ? decision.abstention : undefined;
+  if (row.reason !== 'reviewed' || decision.status !== 'recommended' || decision.confidence.level !== 'supported' ||
+      decision.binding?.packetSha256 !== hashTriage(packet)) return;
+  const kind = decision.classification.value;
+  if (kind !== 'bug') return kind === 'undetermined' ? undefined : `non-bug-${kind}`;
+  const latest = triage.history && journal.historyState(triage.repositoryId);
+  if (!triage.history || !latest || latest.state.status !== 'complete' || latest.binding !== historyBinding(triage.history)) return;
+  const history = journal.caseHistory(row, latest.binding, latest.state.completed);
+  if (!history || history.truncated || history.queryClipped || history.queryTermsLimited) return;
+  const status = history.outcome === 'candidates' ? history.review?.finding.status : undefined;
+  return status === 'duplicate' || status === 'already-fixed' ? `history-${status}` : undefined;
+}
+
+type Plans = { triage: Config; pilot: Config; sonar: Config; publisher?: Config; fleet?: true };
 export function serialScope(plans: Plans) {
   const { triage, pilot, sonar } = plans;
   const settings = validateTriageConfig(triage), scanner = validateSonarIntakeConfig(sonar);
@@ -55,23 +81,32 @@ export async function runSerialCase(plans: Plans, assertConfig: () => Promise<vo
   tick: (config: Config) => Promise<void>; issue: () => Promise<unknown>; services: Services;
 }) {
   const { settings, scanner, repo, target, project, id } = serialScope(plans);
-  const tick = fixture?.tick ?? ((config: Config) => run(config, { once: true, triagePorts: { assertPolicy: assertConfig } }));
+  const triagePorts = { assertPolicy: assertConfig, ...(plans.fleet ? { targetIssue: target.issue } : {}) };
+  const tick = fixture?.tick ?? ((config: Config) => run(config, { once: true, triagePorts }));
   await assertConfig();
   await tick(plans.triage);
   const journal = new TriageJournal(plans.pilot.stateDir, triageScope(plans.triage, settings), !!fixture);
   const { store } = journal;
   try {
     const read = fixture?.issue ?? (async () => createIssueGitHub(repo.slug, settings, process.env.NIGHTCREW_TRIAGE_APP_KEY).issue(target.issue));
+    const seen: { issue?: IssueView } = {};
     const current = async () => {
       await assertConfig();
       const raw = record(await read());
       const issue = decodeIssue(raw, repo.slug, settings);
-      if (!raw || issue?.number !== target.issue) return;
+      seen.issue = issue?.number === target.issue ? issue : undefined;
+      if (!raw || !issue || !seen.issue) return;
       const receipt = admission(journal, settings, issue);
       if (receipt) return { receipt, signal: issueSignal(repo, raw) };
     };
     const selected = await current();
-    if (!selected) return { status: 'held', reason: 'triage-or-history-not-admitted' };
+    if (!selected) {
+      // Fleet frees its slot only when nothing was published or is underway for this case.
+      const idle = !store.state(id) && !store.output(id, 'serial-sonar') && !store.output(id, 'serial-finding') &&
+        !store.output(id, pilotPublicationStage);
+      const reason = plans.fleet && idle && seen.issue ? conclusiveNonAction(journal, settings, seen.issue) : undefined;
+      return reason ? { status: 'no-repair', reason, caseId: id } : { status: 'held', reason: 'triage-or-history-not-admitted' };
+    }
     const binding = { scope: scanner.key, ...selected.receipt };
     store.db.exec('BEGIN IMMEDIATE');
     try {

@@ -19,7 +19,9 @@ import { createHistoryAdmission } from './issue-history-admission.ts';
 
 /** In-process fixture seams, not operator configuration. CLI uses live transports only. */
 export type TriagePorts = { fetch?: typeof fetch; env?: NodeJS.ProcessEnv; now?: () => number; fixtureState?: boolean;
-  assertPolicy?: () => Promise<void>; afterDispatch?: (number: number, effect: string) => void };
+  assertPolicy?: () => Promise<void>; afterDispatch?: (number: number, effect: string) => void;
+  /** Fleet only: poll and dispatch exactly this issue, never sweep the repository. Authority is still rechecked each tick. */
+  targetIssue?: number };
 const ttl = 120_000;
 const maxRetries = 3;
 const stages = ['detective', 'investigator', 'effects'] as const;
@@ -36,6 +38,8 @@ export function triageReport(config: Config, fixtureState = false) {
 
 export async function runIssueTriage(config: Config, once: boolean, ports: TriagePorts = {}): Promise<void> {
   const triage = validateTriageConfig(config);
+  const target = ports.targetIssue;
+  if (target !== undefined && (!Number.isSafeInteger(target) || target < 1)) throw new TriageFault('invalid-target-issue');
   const slug = config.repos[0]!.slug, scope = triageScope(config, triage), now = ports.now ?? Date.now;
   const env = ports.env ?? process.env;
   const journal = new TriageJournal(config.stateDir, scope, ports.fixtureState);
@@ -96,6 +100,14 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
       if (source && source.due > t) return;
       const previous = source?.watermark ?? triage.startAt;
       try {
+        if (target !== undefined) {
+          const view = decodeIssue(await remote.issue(target), slug, triage);
+          if (view && view.number !== target) throw new TriageFault('issue-scope-refused');
+          const held = view?.labels.some(label => triage.policy.holdLabels.some(hold => hold.toLowerCase() === label.toLowerCase()));
+          const entries = view && !view.bot && !held && view.updatedAt >= triage.startAt ? [freeze(view)] : [];
+          journal.admitPoll(entries, previous, now(), () => lease.assert());
+          return;
+        }
         const batch = await readIssueSweep(remote.issuePage, sweep.load(), triage.startAt, previous, t);
         const entries = batch.rows.flatMap(raw => {
           const view = decodeIssue(raw, slug, triage);
@@ -222,7 +234,7 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
         try {
           const { id, generation } = work.item.payload;
           const row = typeof id === 'string' ? journal.case(id) : undefined;
-          if (row && row.state !== 'done' && row.generation === generation && row.due <= now()) {
+          if (row && (target === undefined || row.number === target) && row.state !== 'done' && row.generation === generation && row.due <= now()) {
             if (historyAdmission && !historyAdmission.claim(row)) throw new TriageFault('history-admission-pending');
             await execute(row, assertQueue);
           }
@@ -247,6 +259,7 @@ export async function runIssueTriage(config: Config, once: boolean, ports: Triag
       };
       for (const item of journal.pending(now())) {
         lease.assert();
+        if (target !== undefined && journal.case(item.id)?.number !== target) continue;
         const key = `${item.id}:${item.generation}`;
         if (historyAdmission) {
           const row = journal.case(item.id)!;
