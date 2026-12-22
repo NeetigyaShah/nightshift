@@ -73,31 +73,42 @@ function inspect(directory: string, privateState: boolean): void {
   }
 }
 
-/** CLI/config data only selects a relative namespace; the environment supplies authority. */
-export function operatorStateDirectory(selector: string, local = false): string {
+function selectorParts(selector: string) {
   const parts = selector.split(/[\\/]/);
   if (parts.some(part => part.length > 64 || !/^[a-z\d]/i.test(part) || /[^a-z\d_-]/i.test(part) || windowsDevice(part) || part.toLowerCase() === 'runs')) unsafe();
+  return parts;
+}
+
+function operatorRoot(): string {
+  const override = process.env.NIGHTCREW_STATE_ROOT;
+  const root = absoluteDirectory(override ?? join(realpathSync.native(homedir()), '.nightcrew-state'));
+  directoryChain(root);
+  checkAncestors(root);
+  if (override !== undefined && !lstatSync(root, { throwIfNoEntry: false })) unsafe();
+  checkPrivate(root);
+  return root;
+}
+
+// A local session can never select an operator namespace, even for a nested name.
+export function localSessionDirectory(selector: string): string {
+  selectorParts(selector);
+  const session = createHash('sha256').update(selector).digest('hex');
   return stateIO(() => {
-    const override = process.env.NIGHTCREW_STATE_ROOT;
-    const root = absoluteDirectory(override ?? join(realpathSync.native(homedir()), '.nightcrew-state'));
-    directoryChain(root);
-    checkAncestors(root);
-    if (override !== undefined && !lstatSync(root, { throwIfNoEntry: false })) unsafe();
-    checkPrivate(root);
-    // Local triage must not forward selector components into the path resolver.
-    // Keep the existing on-disk session ID and reject anything but a single hex segment.
-    if (local) {
-      const session = createHash('sha256').update(selector).digest('hex');
-      if (!/^[a-f0-9]{64}(?![\s\S])/u.test(session)) unsafe();
-      const parent = join(root, '.local-triage');
-      const directory = resolve(parent, session);
-      if (dirname(directory) !== parent) unsafe();
-      directoryChain(directory);
-      checkPrivate(parent);
-      checkPrivate(directory);
-      inspect(directory, true);
-      return directory;
-    }
+    const parent = join(operatorRoot(), '.local-triage');
+    const directory = resolve(parent, session);
+    if (dirname(directory) !== parent) unsafe();
+    directoryChain(directory);
+    checkPrivate(parent);
+    checkPrivate(directory);
+    inspect(directory, true);
+    return directory;
+  });
+}
+
+export function operatorStateDirectory(selector: string): string {
+  const parts = selectorParts(selector);
+  return stateIO(() => {
+    const root = operatorRoot();
     const directory = join(root, ...parts);
     const child = relative(root, directory);
     if (!child || isAbsolute(child) || child === '..' || child.startsWith(`..${sep}`)) unsafe();
