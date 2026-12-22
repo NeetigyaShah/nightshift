@@ -95,7 +95,7 @@ npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc 
 npm run nightcrew -- local-triage --snapshot $snapshot --state-dir $known --doc $doc
 ```
 
-The first command exits after SQLite saves Detective with `completed: ["input", "detective"]` and `next: ["investigator"]`. The second process resumes only Investigator with the frozen inputs. Run it again to read the saved note without another model call. After an abrupt kill, an unfinished step can rerun after lease expiry (up to 30 seconds). Keep the same arguments to resume: local sessions use `.local-triage/<SHA-256 of the UTF-8 session name>/` under the operator root, separate from live state.
+The first command exits after SQLite saves Detective with `completed: ["input", "detective"]` and `next: ["investigator"]`. The second process resumes only Investigator with the frozen inputs. Run it again to read the saved note without another model call. After an abrupt kill, an unfinished step can rerun after lease expiry (up to 30 seconds). Keep the same arguments to resume: local sessions are separate records in the private `.local-triage` database, separate from live state. Older per-folder demo sessions are left untouched; start a fresh demo session after upgrading.
 
 ### Example 2: docs do not explain the impact
 

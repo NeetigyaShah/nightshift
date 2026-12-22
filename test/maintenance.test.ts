@@ -103,7 +103,7 @@ function modelFixture(answers: (object | Response)[]) {
 
 test('model triage checkpoints Detective and resumes with the original finding, docs and note', async () => {
   const f = await fixture();
-  const options = { snapshot: f.feed, stateDir: f.config.stateDir, checkout: f.repo.path, docs: ['service.md'], pause: true };
+  const options = { snapshot: f.feed, stateDir: f.config.stateDir, session: 'first', checkout: f.repo.path, docs: ['service.md'], pause: true };
   const excerpt = 'service.retries limits retries after transient failures; a lower value allows fewer attempts before surfacing the error.';
   const citations = [{ source: 'D1', quote: 'a lower value allows fewer attempts before surfacing the error' }];
   const model = modelFixture([{ impact: 'The service may surface a transient error sooner. Unsubstantiated outage claim.', citations },
@@ -115,6 +115,7 @@ test('model triage checkpoints Detective and resumes with the original finding, 
     const paused = await localTriage(options, model.dependencies);
     assert.deepEqual(paused, { status: 'paused', resumed: false, completed: ['input', 'detective'], next: ['investigator'] });
     assert.equal(model.requests.length, 1);
+    await assert.rejects(localTriage({ ...options, session: 'different' }, { env: {} }), /No NightCrew model configured/);
     const store = new Store(options.stateDir);
     try {
       const id = String(store.db.prepare('SELECT id FROM cases').get()?.id);
@@ -150,7 +151,7 @@ test('model triage rejects invented citations and prints impact unknown', async 
   try {
     await writeFile(f.feed, JSON.stringify(drift));
     await writeFile(join(f.repo.path, 'service.md'), 'service.retries is a numeric setting.\n');
-    const result = await localTriage({ snapshot: f.feed, stateDir: f.config.stateDir, checkout: f.repo.path, docs: ['service.md'], pause: false }, model.dependencies);
+    const result = await localTriage({ snapshot: f.feed, stateDir: f.config.stateDir, session: 'citations', checkout: f.repo.path, docs: ['service.md'], pause: false }, model.dependencies);
     assert.equal(model.requests.length, 2);
     assert.match(result.note ?? '', /impact unknown/);
     assert.doesNotMatch(result.note ?? '', /unavailable|all requests will fail/);
@@ -159,7 +160,7 @@ test('model triage rejects invented citations and prints impact unknown', async 
 
 test('local triage refuses missing model settings and does not invent a mismatch', async () => {
   const f = await fixture();
-  const options = { snapshot: f.feed, stateDir: f.config.stateDir, checkout: f.repo.path, docs: [], pause: true };
+  const options = { snapshot: f.feed, stateDir: f.config.stateDir, session: 'model-config', checkout: f.repo.path, docs: [], pause: true };
   try {
     await writeFile(f.feed, JSON.stringify({ desired: drift.desired, actual: drift.desired }));
     await assert.rejects(localTriage(options, { env: {} }), /No NightCrew model configured/);
@@ -169,7 +170,7 @@ test('local triage refuses missing model settings and does not invent a mismatch
 
 test('model transport errors do not leak credentials or repeat completed Detective', async () => {
   const f = await fixture();
-  const options = { snapshot: f.feed, stateDir: f.config.stateDir, checkout: f.repo.path, docs: [], pause: false };
+  const options = { snapshot: f.feed, stateDir: f.config.stateDir, session: 'transport', checkout: f.repo.path, docs: [], pause: false };
   const unknown = { impact: 'impact unknown', citations: [] };
   const model = modelFixture([unknown, new Response(modelKey, { status: 401 }), unknown]);
   try {

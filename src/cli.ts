@@ -17,7 +17,7 @@ import { sonarIntakeReport, validateSonarIntakeConfig, type SonarIntakePorts } f
 import { readPilotOutcome } from './pilot-outcome.ts';
 import { publishPilot, type PilotPublicationFixture } from './pilot-publication.ts';
 import { applyManualHandoff } from './pilot-handoff.ts';
-import { localSessionDirectory, operatorStateDirectory, trustedStateDirectory } from './state-path.ts';
+import { localTriageSession, operatorLocalTriageDirectory, operatorStateDirectory, trustedStateDirectory } from './state-path.ts';
 import type { Command, Config, Kind } from './types.ts';
 
 const kinds: Kind[] = ['issue', 'sonar', 'dependency', 'flaky', 'incident', 'docs', 'pull-request', 'alert', 'config'];
@@ -206,9 +206,10 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     } });
     if (!values.snapshot || !values['state-dir']) throw new Error('Usage: local-triage --snapshot PATH --state-dir DIRECTORY [--doc REPO_PATH] [--pause-after-detective]');
     const checkout = await realpath(fileURLToPath(new URL('..', import.meta.url)));
-    const stateDir = localSessionDirectory(values['state-dir']);
+    const session = localTriageSession(values['state-dir']);
+    const stateDir = operatorLocalTriageDirectory();
     if (within(checkout, stateDir) || within(stateDir, checkout)) throw new Error('Local triage state must be outside the NightCrew checkout');
-    const { note, ...status } = await localTriage({ snapshot: resolve(values.snapshot), stateDir, checkout,
+    const { note, ...status } = await localTriage({ snapshot: resolve(values.snapshot), stateDir, session, checkout,
       docs: values.doc ?? [], pause: values['pause-after-detective'] === true });
     print(redact({ time: new Date().toISOString(), event: 'local-triage.result', ...status }));
     if (note) print(JSON.parse(redact(note)));

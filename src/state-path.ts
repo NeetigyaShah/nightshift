@@ -73,42 +73,35 @@ function inspect(directory: string, privateState: boolean): void {
   }
 }
 
-function selectorParts(selector: string) {
+function selectorParts(selector: string): string[] {
   const parts = selector.split(/[\\/]/);
   if (parts.some(part => part.length > 64 || !/^[a-z\d]/i.test(part) || /[^a-z\d_-]/i.test(part) || windowsDevice(part) || part.toLowerCase() === 'runs')) unsafe();
   return parts;
 }
 
-function operatorRoot(): string {
-  const override = process.env.NIGHTCREW_STATE_ROOT;
-  const root = absoluteDirectory(override ?? join(realpathSync.native(homedir()), '.nightcrew-state'));
-  directoryChain(root);
-  checkAncestors(root);
-  if (override !== undefined && !lstatSync(root, { throwIfNoEntry: false })) unsafe();
-  checkPrivate(root);
-  return root;
-}
-
-// A local session can never select an operator namespace, even for a nested name.
-export function localSessionDirectory(selector: string): string {
+/** Local session names are SQLite data, never directory names. */
+export function localTriageSession(selector: string): string {
   selectorParts(selector);
-  const session = createHash('sha256').update(selector).digest('hex');
-  return stateIO(() => {
-    const parent = join(operatorRoot(), '.local-triage');
-    const directory = resolve(parent, session);
-    if (dirname(directory) !== parent) unsafe();
-    directoryChain(directory);
-    checkPrivate(parent);
-    checkPrivate(directory);
-    inspect(directory, true);
-    return directory;
-  });
+  return createHash('sha256').update(selector).digest('hex');
 }
 
+export function operatorLocalTriageDirectory(): string {
+  return privateStateDirectory(['.local-triage']);
+}
+
+/** CLI/config data only selects a relative namespace; the environment supplies authority. */
 export function operatorStateDirectory(selector: string): string {
-  const parts = selectorParts(selector);
+  return privateStateDirectory(selectorParts(selector));
+}
+
+function privateStateDirectory(parts: readonly string[]): string {
   return stateIO(() => {
-    const root = operatorRoot();
+    const override = process.env.NIGHTCREW_STATE_ROOT;
+    const root = absoluteDirectory(override ?? join(realpathSync.native(homedir()), '.nightcrew-state'));
+    directoryChain(root);
+    checkAncestors(root);
+    if (override !== undefined && !lstatSync(root, { throwIfNoEntry: false })) unsafe();
+    checkPrivate(root);
     const directory = join(root, ...parts);
     const child = relative(root, directory);
     if (!child || isAbsolute(child) || child === '..' || child.startsWith(`..${sep}`)) unsafe();

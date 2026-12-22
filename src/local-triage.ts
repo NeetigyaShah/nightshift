@@ -21,15 +21,17 @@ const graph = defineWorkflow({
   ],
 });
 
-export async function localTriage(options: { snapshot: string; stateDir: string; checkout: string; docs: string[]; pause: boolean },
+export async function localTriage(options: { snapshot: string; stateDir: string; session: string; checkout: string; docs: string[]; pause: boolean },
   dependencies: { env?: NodeJS.ProcessEnv; fetch?: typeof fetch } = {}) {
-  // One sample per isolated demo state directory; never use the live crew's queue or cases.
-  const { stateDir } = options;
+  // One sample per session in the dedicated local database, separate from live state.
+  const { stateDir, session } = options;
   const store = new Store(stateDir);
   let owner: ReturnType<Store['claim']>;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   try {
-    let row = store.db.prepare('SELECT id FROM cases LIMIT 1').get();
+    store.db.exec('CREATE TABLE IF NOT EXISTS local_triage_sessions (session TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE)');
+    const sessionRow = store.db.prepare('SELECT id FROM local_triage_sessions WHERE session=?');
+    let row = sessionRow.get(session);
     const env = dependencies.env ?? process.env;
     const source = { snapshot: options.snapshot, docs: options.docs };
     if (!withoutCredentials(JSON.stringify(source), env.NIGHTCREW_MODEL_API_KEY?.trim())) throw new Error('Do not put credentials in triage paths');
@@ -46,9 +48,10 @@ export async function localTriage(options: { snapshot: string; stateDir: string;
       const sources = await readTriageSources(options.checkout, options.docs, finding, settings?.key);
       store.db.exec('BEGIN IMMEDIATE');
       try {
-        row = store.db.prepare('SELECT id FROM cases LIMIT 1').get();
+        row = sessionRow.get(session);
         if (!row) {
-          const id = store.inbox(signal);
+          const id = store.inbox({ ...signal, id: session });
+          store.db.prepare('INSERT INTO local_triage_sessions VALUES(?,?)').run(session, id);
           store.save(id, 'local-source', source);
           store.save(id, 'local-input', { finding, sources } satisfies TriageInput);
           row = { id };
@@ -61,7 +64,7 @@ export async function localTriage(options: { snapshot: string; stateDir: string;
     }
     const id = String(row.id);
     if (JSON.stringify(store.output(id, 'local-source')) !== JSON.stringify(source)) throw new Error('Use the original snapshot and --doc arguments or a fresh state directory');
-    owner = store.claim('local-triage', id, 30_000);
+    owner = store.claim(`local-triage:${id}`, id, 30_000);
     if (!owner) throw new Error('Local triage is owned by another process; wait for the lease to expire after a crash');
     const checkpoint = store.checkpoint(id);
     if (checkpoint?.phase === 'finished') {
