@@ -37,12 +37,13 @@ test('operator selectors are strict descendants, not paths, SQLite URIs or optio
     root, `${root}-sibling`, '/tmp/state', 'C:state', '\\\\server\\share', 'file:cases.sqlite?mode=memory',
     ':memory:', '--state', 'state?mode=ro', 'state:stream', 'nested//ok', 'nested/', 'runs/another', 'NUL', 'ok\n']) {
     assert.throws(() => operatorStateDirectory(input), unsafe);
-    assert.throws(() => localSessionDirectory(input), unsafe);
+    assert.throws(() => localTriageSession(input), unsafe);
   }
   assert.equal(operatorStateDirectory('pilot_A/phase-2'), join(root, 'pilot_A', 'phase-2'));
   assert.equal(operatorLocalTriageDirectory(), join(root, '.local-triage'));
   assert.match(localTriageSession('pilot_A'), /^[a-f0-9]{64}$/);
   assert.notEqual(localTriageSession('pilot_A'), localTriageSession('pilot_B'));
+  assert.notEqual(localTriageSession('pilot_A/phase-2'), localTriageSession('pilot_A'));
   assert.deepEqual(readdirSync(root), []);
   process.env.NIGHTCREW_STATE_ROOT = 'relative-root';
   assert.throws(() => operatorStateDirectory('pilot'), unsafe);
