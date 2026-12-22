@@ -69,7 +69,7 @@ export async function runAutopilot(options: Options): Promise<Case[]> {
   const log = (issue: number | undefined, stage: string, outcome: string, extra: Record<string, unknown> = {}) => {
     const time = new Date().toISOString();
     appendFileSync(join(state, 'runs', `${run}.jsonl`), JSON.stringify({ time, run, sequence: sequence++, elapsedMs: Math.floor(performance.now() - origin), issue, stage, outcome, ...extra }) + '\n', { mode: 0o600 });
-    (options.log ?? console.log)(`${time.slice(11, 19)} ${issue ? `#${issue} ` : ''}${stage}: ${outcome}`);
+    (options.log ?? console.log)(`${time.slice(11, 19)} ${issue ? `#${issue} ` : ''}${stage}: ${outcome}${typeof extra.reason === 'string' ? ` (${extra.reason.slice(0, 300)})` : ''}`);
   };
   const save = async (item: Case) => {
     const file = join(state, 'cases', `${item.number}.json`);
