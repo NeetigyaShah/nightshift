@@ -6,7 +6,7 @@ import { pilotPublicationStage, readPilotPublication, type PilotApproval, type P
 import { publish, publisherCapabilities } from './publisher.ts';
 import { confirmLinkedCase, linkedRemediation } from './linked-remediation.ts';
 import { productionCaseEvidence } from './sonar-case-reader.ts';
-import { remediationReader } from './sonar-remediation-reader.ts';
+import { approvedScan, remediationReader } from './sonar-remediation-reader.ts';
 import type { SonarCaseEvidence } from './sonar-case-admission.ts';
 import { assertPilotBinding } from './repair.ts';
 import { trustedStateDirectory } from './state-path.ts';
@@ -152,6 +152,10 @@ export async function publishPilot(pilotConfig: Config, config: Config, pins: Pi
         const ports = { ...capabilities };
         if (link) {
           const finding = link.pin.finding;
+          if (options.preapprovedPatch) {
+            ports.approveScan = anchor => anchor.baseBranch === link.branch &&
+              approvedScan(config, anchor, approval.repair.vortex.diffSha256, link.rule);
+          }
           signal.data = { key: finding.id, version: finding.version };
           const acquire = options.fixture ? capabilities.remediation : remediationReader(config,
             options.preapprovedPatch ? { inspectedPatch: approval.repair.vortex.diffSha256 } : undefined);

@@ -13,5 +13,6 @@ export function linkedPilotInspection(directory: string, project: string,
   const { before, after } = outcome;
   if (outcome.baseline.base !== link.base || before?.sha !== link.base || after?.outcome !== 'passed')
     return { status: 'pilot-inspection-mismatch' as const };
-  return { status: 'local-inspection-recorded' as const, base: link.base, candidate: after.sha };
+  return { status: 'local-inspection-recorded' as const, base: link.base, candidate: after.sha,
+    ...('publicationHandoff' in outcome && outcome.publicationHandoff ? { publication: outcome.publicationHandoff } : {}) };
 }

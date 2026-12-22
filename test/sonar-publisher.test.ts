@@ -166,6 +166,19 @@ test('Sonar repair needs a trusted reader, pinned finding, and exact passing ver
   await assert.rejects(readdir(f.config.stateDir), { code: 'ENOENT' });
 });
 
+test('a refused shift patch never reaches the scanner or GitHub writes, including on restart', async t => {
+  const f = await publisherFixture(t);
+  const ports = { ...f.ports, approveScan: () => false };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await f.run({ ports });
+    assert.equal(result.status, 'blocked');
+    assert.match(result.reason, /patch approval/);
+  }
+  assert.equal(f.counts.scans, 0);
+  assert.equal(f.counts.pushes, 0);
+  assert.equal(f.counts.posts, 0);
+});
+
 test('Sonar repair fails closed before push and PR on stale, insufficient, or non-remediating evidence', async t => {
   type Fixture = Awaited<ReturnType<typeof publisherFixture>>;
   const cases: [string, (f: Fixture) => void, RegExp, number][] = [

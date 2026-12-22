@@ -392,7 +392,8 @@ async function baselineTask(api: Api, id: Identity, analysisId: string): Promise
 
 const normalizedUrl = (u: URL) => `${u.origin}${u.pathname.replace(/\/$/, '')}`;
 
-function matchPolicy(config: Config, anchor: Anchor, now: number, inspectedPatch?: string) {
+type ScanAnchor = Omit<Anchor, 'taskId' | 'analysisId'>;
+function matchPolicy(config: Config, anchor: ScanAnchor, now: number, inspectedPatch?: string) {
   need(typeof anchor.sonarUrl === 'string' && typeof config.sonarUrl === 'string', 'sonar-config');
   const base = URL.parse(config.sonarUrl!), pinned = URL.parse(anchor.sonarUrl);
   need(base && pinned && base.protocol === 'https:' && !base.username && !base.password && !base.search && !base.hash &&
@@ -400,7 +401,7 @@ function matchPolicy(config: Config, anchor: Anchor, now: number, inspectedPatch
   const repo = config.repos.find(r => r.slug === anchor.repository);
   need(repo && repo.sonarProject === anchor.project && token(anchor.project), 'sonar-config');
   need(sha1(anchor.base) && sha1(anchor.candidate) && anchor.base !== anchor.candidate && anchor.baseBranch !== anchor.branch &&
-    token(anchor.taskId) && token(anchor.analysisId) && token(anchor.findingKey) && sha256(anchor.findingVersion), 'anchor-invalid');
+    token(anchor.findingKey) && sha256(anchor.findingVersion), 'anchor-invalid');
   const policy = readPolicyFile(config.stateDir, now, anchor.candidate);
   const url = normalizedUrl(base!);
   const scopes = policy.scopes.filter(s => s.repository === anchor.repository && s.project === anchor.project &&
@@ -418,8 +419,22 @@ function matchPolicy(config: Config, anchor: Anchor, now: number, inspectedPatch
   return { base: base!, instance: digest([base!.origin, base!.pathname.replace(/\/$/, '')]), scope, diff: diffs[0]! };
 }
 
+// The scanner uploads code. Check the protected patch before submission, and
+// independently re-read the policy with the resulting analysis before publication.
+export function approvedScan(config: Config, anchor: ScanAnchor, inspectedPatch: string, rule: string): boolean {
+  if (!sha256(inspectedPatch)) return false;
+  try {
+    const { scope, diff } = matchPolicy(config, anchor, Date.now(), inspectedPatch);
+    return scope.rule === rule && shortcutKeys.every(key => diff[key] === 'absent');
+  } catch (error) {
+    if (error instanceof Refusal) return false;
+    throw error;
+  }
+}
+
 export async function collectSonarRemediation(config: Config, anchor: Anchor, ports: SonarRemediationPorts = {}): Promise<SonarRemediationRead> {
   try {
+    need(token(anchor.taskId) && token(anchor.analysisId), 'anchor-invalid');
     const now = (ports.now ?? Date.now)();
     const { base, instance, scope: row, diff } = matchPolicy(config, anchor, now, ports.inspectedPatch);
     const scope: TrustedScope = { repository: row.repository, instance, project: row.project, rule: row.rule, findingKey: row.findingKey,

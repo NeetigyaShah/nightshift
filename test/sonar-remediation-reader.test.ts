@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { decideSonarRemediation } from '../src/sonar-remediation-evidence.ts';
-import { collectSonarRemediation, describeSonarRemediationBaseline, remediationReader, sonarContextScheme,
+import { approvedScan, collectSonarRemediation, describeSonarRemediationBaseline, remediationReader, sonarContextScheme,
   sonarRemediationPolicyFile } from '../src/sonar-remediation-reader.ts';
 import type { Config } from '../src/types.ts';
 
@@ -124,6 +124,10 @@ test('unattended remediation requires the exact independently inspected preappro
     doc.diffs = [];
   });
   assert.deepEqual(await inspect('b'.repeat(64)), { status: 'refused', reason: 'policy-diff-missing' });
+  assert.equal(approvedScan(f.config, f.anchor, 'b'.repeat(64), rule), false);
+  assert.equal(approvedScan(f.config, { ...f.anchor, branch: 'other' }, patchSha256, rule), false);
+  assert.equal(approvedScan(f.config, f.anchor, patchSha256, rule), true);
+  assert.equal(f.calls.length, 0);
   const result = await inspect(patchSha256);
   assert.ok(result.status === 'ready');
   assert.equal(result.decision.reason, 'finding-disappeared');

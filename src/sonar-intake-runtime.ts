@@ -227,13 +227,18 @@ export function sonarIntakeReport(config: Config) {
       !!store.db.prepare(`SELECT 1 FROM sonar_case_link WHERE instance=? AND project=? AND finding_key=? AND finding_ref=? AND case_id=?`)
         .get(scope.identity.instance, scope.identity.project, saved.selected.key, saved.selected.ref, saved.caseLink.canonicalCase);
     const caseLink = pinned ? saved.caseLink : null;
-    return { ...saved, caseLink, exclusions: saved.exclusions ?? exclusions(),
-      blockers: caseLink ? [handoffMissing] : ['independent-same-cause-and-canonical-authority-unavailable', handoffMissing],
+    const pilotInspection = caseLink && linkedPilotInspection(config.stateDir, scope.identity.project, {
+      repository: scope.identity.repository, issue: caseLink.issueNumber, caseId: caseLink.canonicalCase, base: scope.identity.sha,
+    });
+    const handoff = pilotInspection?.status === 'local-inspection-recorded' && pilotInspection.publication;
+    const reason = handoff ? `publication-${handoff.status}` : saved.reason;
+    const blockers = caseLink ? [handoffMissing] : ['independent-same-cause-and-canonical-authority-unavailable', handoffMissing];
+    return { ...saved, caseLink, exclusions: saved.exclusions ?? exclusions(), reason,
+      status: handoff && handoff.status === 'published' ? 'published' : saved.status,
+      blockers: handoff ? (handoff.status === 'published' ? [] : [reason]) : blockers,
       caseLinkRefusal: caseLink ? null : saved.caseLink ? 'canonical-case-unverified'
         : saved.caseLinkRefusal ?? (saved.selected ? 'evidence-unavailable' : null),
-      ...(caseLink && saved.selected ? { pilotInspection: linkedPilotInspection(config.stateDir, scope.identity.project, {
-        repository: scope.identity.repository, issue: caseLink.issueNumber, caseId: caseLink.canonicalCase, base: scope.identity.sha,
-      }) } : {}) };
+      ...(pilotInspection ? { pilotInspection } : {}) };
   }
   finally { store.close(); }
 }

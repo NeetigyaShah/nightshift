@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sonarRemediationPolicyFile } from './sonar-remediation-reader.ts';
+import { causeReceiptFile } from './sonar-case-reader.ts';
 import { localTriage } from './local-triage.ts';
 import { run } from './crew.ts';
 import { readCaseHistory } from './case-history.ts';
@@ -145,11 +146,13 @@ export async function main(args = process.argv.slice(2), options: { triagePorts?
     }
     if (unattended) {
       if (publisher?.publish !== true || publisher.stateDir !== pilot.stateDir) throw new Error('Missing matching shift publisher configuration');
-      const policy = resolve(pilot.stateDir, sonarRemediationPolicyFile);
-      const entry = await lstat(policy);
-      if (!entry.isFile() || entry.nlink !== 1 || entry.size > 1024 * 1024 || await realpath(policy) !== policy ||
-          entry.uid !== process.getuid?.() || (entry.mode & 0o022)) throw new Error('Shift requires protected remediation policy');
-      pins.set(policy, { path: policy, digest: hashTriage(await readFile(policy, 'utf8')) });
+      for (const name of [sonarRemediationPolicyFile, causeReceiptFile]) {
+        const policy = resolve(pilot.stateDir, name);
+        const entry = await lstat(policy);
+        if (!entry.isFile() || entry.nlink !== 1 || entry.size > 1024 * 1024 || await realpath(policy) !== policy ||
+            entry.uid !== process.getuid?.() || (entry.mode & 0o022)) throw new Error('Shift requires protected remediation and cause approvals');
+        pins.set(policy, { path: policy, digest: hashTriage(await readFile(policy, 'utf8')) });
+      }
     }
     const assertConfig = async () => {
       for (const [file, pin] of pins) {
