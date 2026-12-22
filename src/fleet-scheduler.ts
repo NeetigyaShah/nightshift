@@ -165,7 +165,10 @@ export async function scheduleFleet(store: Store, config: FleetConfig, ports: Fl
     store.log('fleet.start', { repo: config.repo, branch: config.branch, queued: queue.length, active: active.size, limit: config.limit });
     const started = performance.now();
     while (!stopped && performance.now() < deadline) {
-      await guard();
+      await ports.assertConfig();
+      lease.assert();
+      // Reaching the deadline during a check is a normal end of shift, not a failure.
+      if (performance.now() >= deadline) break;
       const capacity = Math.min(config.limit, options.budget?.() ?? executionBudget(config));
       while (running.size < capacity) {
         const slot = next();

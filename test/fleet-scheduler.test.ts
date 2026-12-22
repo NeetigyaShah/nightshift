@@ -152,6 +152,16 @@ test('a superseded lease cannot save an outcome and a changed approval cannot re
   assert.equal(continued, false);
 });
 
+test('a deadline that passes during a config check ends the shift normally without new work', async t => {
+  const { store, config, ports } = fixture(t, 1);
+  let now = 1000, checks = 0;
+  t.mock.method(performance, 'now', () => now);
+  ports.assertConfig = async () => { if (++checks === 2) now += 6 * 60 * 60_000; };
+  ports.tick = async () => assert.fail('No dispatch after the deadline');
+  assert.equal((await scheduleFleet(store, config, ports, { budget: () => 1 })).active, 0);
+  assert.equal(checks, 2);
+});
+
 test('one provider outage does not shorten backoff or block independent work', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 100000 });
   const { ports, once } = fixture(t);
