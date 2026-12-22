@@ -95,11 +95,15 @@ export async function connectSonar(prompt: Prompt, fork: { repo: string; login: 
   }
 }
 
-async function terminal(): Promise<Prompt & { close(): void }> {
+async function terminal(): Promise<Prompt & { close(): void; pause<T>(work: () => Promise<T>): Promise<T> }> {
   let muted = false;
   const output = new Writable({ write(chunk, _encoding, done) { if (!muted) process.stdout.write(chunk); done(); } });
-  const lines = createInterface({ input: process.stdin, output, terminal: process.stdin.isTTY === true });
-  lines.on('SIGINT', () => { process.stdout.write('\nStopped. Your answers so far are saved.\n'); process.exit(130); });
+  const open = () => {
+    const created = createInterface({ input: process.stdin, output, terminal: process.stdin.isTTY === true });
+    created.on('SIGINT', () => { process.stdout.write('\nStopped. Your answers so far are saved.\n'); process.exit(130); });
+    return created;
+  };
+  let lines = open();
   return {
     say: line => { console.log(line); },
     async ask(question, fallback) { return (await lines.question(`${question}${fallback ? ` [${fallback}]` : ''}: `)).trim() || fallback || ''; },
@@ -108,6 +112,8 @@ async function terminal(): Promise<Prompt & { close(): void }> {
       try { return (await lines.question('')).trim(); } finally { muted = false; process.stdout.write('\n'); }
     },
     close() { lines.close(); },
+    // The sign-in program needs the keyboard to itself.
+    async pause(work) { lines.close(); try { return await work(); } finally { lines = open(); } },
   };
 }
 const interactive = (file: string, args: string[]) => new Promise<number>((resolve, reject) => {
@@ -163,10 +169,12 @@ async function start(argv: string[]) {
     if (!binary) throw new Error('Tirion is not installed; run start.sh');
     const probe = () => signedInTirion(binary, { privateDirectory })({ mode: 'ask', cwd: state, timeoutMinutes: 2, prompt: 'Set ready to true. Use no tools.',
       schema: { type: 'object', additionalProperties: false, required: ['ready'], properties: { ready: { type: 'boolean' } } } });
-    while (!(await probe()).completed) {
+    let reply = await probe();
+    while (!reply.completed) {
       prompt.say('Tirion needs you to sign in. Choose your provider and follow its page.');
-      await interactive(binary, ['auth', 'login', '--setup', '--no-browser']);
-      if (!(await probe()).completed && (await prompt.ask('Tirion still did not answer. Try signing in again? y or n', 'y')).toLowerCase() !== 'y') throw new Error('Tirion is not signed in. "tirion doctor --probe" shows why');
+      await prompt.pause(() => interactive(binary, ['auth', 'login', '--setup', '--no-browser']));
+      reply = await probe();
+      if (!reply.completed && (await prompt.ask(`Tirion still did not answer (${reply.problem ?? 'no reason given'}). Sign in again? y or n`, 'y')).toLowerCase() !== 'y') throw new Error('Tirion is not signed in. "tirion doctor --probe" shows why');
     }
     prompt.say('Tirion is signed in and answering.');
 

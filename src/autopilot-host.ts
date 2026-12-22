@@ -96,7 +96,7 @@ export async function copyDependencies(from: string, to: string) {
 export async function removeTree(path: string) { await rm(path, { recursive: true, force: true, maxRetries: 3 }); }
 
 export type TirionTask = { mode: 'ask' | 'build'; cwd: string; prompt: string; schema: object; timeoutMinutes: number; signal?: AbortSignal };
-export type TirionReply = { output?: Record<string, unknown>; completed: boolean };
+export type TirionReply = { output?: Record<string, unknown>; completed: boolean; problem?: string };
 export type TirionRunner = (task: TirionTask) => Promise<TirionReply>;
 
 const never = ['browser_*', 'computer_*', 'websearch', 'webfetch', 'github_read', 'mcp__*', 'publish_pr_review', 'delegate*', 'session_message', 'session_create'];
@@ -131,11 +131,12 @@ export function signedInTirion(binary: string, options: { gitDirectory?: string;
     const result = await runProgram(file, all, { cwd: task.cwd, stdin: task.prompt, signal: task.signal,
       timeoutMs: (task.timeoutMinutes + 1) * 60_000, env: cleanEnv(vortexEnv(options.vortex)) });
     try {
-      const receipt = JSON.parse(result.output) as { outcome?: { status?: string }; structured_output?: unknown };
+      const receipt = JSON.parse(result.output) as { outcome?: { status?: string }; structured_output?: unknown; error?: unknown };
       const output = receipt.structured_output;
       return { completed: result.code === 0 && receipt.outcome?.status === 'completed',
+        ...(typeof receipt.error === 'string' ? { problem: receipt.error.replace(/\s+/g, ' ').slice(0, 300) } : {}),
         ...(output && typeof output === 'object' && !Array.isArray(output) ? { output: output as Record<string, unknown> } : {}) };
-    } catch { return { completed: false }; }
+    } catch { return { completed: false, problem: result.timedOut ? 'Tirion ran out of time' : 'Tirion stopped without a result' }; }
   };
 }
 

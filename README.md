@@ -2,7 +2,47 @@
 
 NightCrew is an open-source project for the [WeMakeDevs Night Shift hackathon](https://www.wemakedevs.org/hackathons/nightshift). It turns routine maintenance signals into evidence-backed triage and reviewable fixes for repositories the operator owns or is explicitly authorized to use.
 
-## Quick start on a new machine
+## Start with one command
+
+Point NightCrew at a fork you own. It works through that fork's issues and opens tested draft pull requests.
+
+**Windows** (PowerShell, in this folder; it sets up Ubuntu in WSL when missing):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File start.ps1 OWNER/REPO
+```
+
+**Ubuntu 24.04 or WSL** (in the Linux home folder, not `/mnt`):
+
+```bash
+bash start.sh OWNER/REPO
+```
+
+Leave out `OWNER/REPO` to choose from a list of your forks. The first run installs the tools and asks for:
+
+1. **GitHub:** a fine-grained token for only that fork, typed at a hidden prompt. Permissions: Contents, Issues and Pull requests read/write. Your token must not include Workflows or Administration.
+2. **Tirion:** sign in with a subscription or an API key. NightCrew uses this sign-in for all model work.
+3. **SonarQube Cloud:** a token, typed at a hidden prompt, and the project for the fork. Create the project at [sonarcloud.io/projects/create](https://sonarcloud.io/projects/create) with automatic analysis on. Vortex is used when the account has it.
+4. **Issues:** how many recent issues to copy from the original project into your fork.
+
+Then it runs for six hours. Run the same command again to continue after a stop or a restart; answers are remembered in `~/.config/nightcrew`, readable only by you.
+
+| Option | Effect |
+|---|---|
+| `--status` | Show each issue and its pull request |
+| `--hours 8` | Run for another length of time (default 6) |
+| `--parallel 3` | Work on up to 6 issues at once (default 2) |
+| `--issues 50` | Copy up to 50 more issues first |
+| `--change` | Enter the token, fork and SonarQube project again |
+
+For each issue NightCrew labels it, links a likely duplicate, or fixes it. A fix is published only when a new test fails on the original code and passes with the change, the full test suite passes, and a separate Tirion session approves the diff. If the original suite already fails in the sandbox, the pull request says so. The pull request stays a draft until SonarQube passes; SonarQube findings go back to Tirion for up to two more rounds. NightCrew never merges, never force-pushes and never writes to the original project.
+
+- Only issues opened by the token's owner are worked on. Add the label `nightcrew: hold` to keep one out.
+- Repository tests run without network access, your home folder or saved credentials. Changes to dependencies, lock files, configuration, CI files and dotfiles are refused.
+- Install and test commands are found automatically for Node.js repositories (npm, Yarn, pnpm; Jest, Vitest or `npm test`). For anything else, add `"commands": { "install": [...], "test": [...], "suite": [...] }` to `settings.json` in `~/.local/share/nightcrew/forks/OWNER--REPO/`. The changed test folders are added to the end of `test`.
+- Every run writes a timed log to `state/runs` in the same folder.
+
+## Isolated triage worker (labels only)
 
 Needs Ubuntu 24.04 or newer, or WSL2 Ubuntu with systemd. You also need a fine-grained GitHub token for **your fork only** and an HTTPS Chat Completions model with its key. Clone inside the Linux home folder, not under `/mnt`, then run one command:
 

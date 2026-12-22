@@ -113,7 +113,7 @@ export async function runAutopilot(options: Options): Promise<Case[]> {
           'evidence: 1 to 3 short exact quotes copied from files here that support your answer. areas: only when clearly right. duplicateOf: the number of an OLDER listed issue with the same root cause, else 0.',
           `ISSUE ${report}`, `OTHER ISSUES ${JSON.stringify(others.filter(other => other.number < item.number).slice(-150).map(other => ({ number: other.number, title: other.title.slice(0, 160) })))}`].join('\n\n') });
         const out = reply.output;
-        if (!reply.completed || !out) throw new Unavailable('Tirion did not finish triage');
+        if (!reply.completed || !out) throw new Unavailable(`Tirion did not finish triage. ${reply.problem ?? ''}`);
         let supported = false;
         for (const entry of Array.isArray(out.evidence) ? out.evidence as { path?: unknown; quote?: unknown }[] : []) {
           if (typeof entry.path !== 'string' || typeof entry.quote !== 'string' || entry.quote.trim().length < 8) continue;
@@ -152,7 +152,7 @@ export async function runAutopilot(options: Options): Promise<Case[]> {
         if (options.signal?.aborted) throw new Unavailable('stopped');
         const status = (await git(folder, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], { trim: false })).split('\0').filter(Boolean);
         if (!status.length) {
-          if (!reply.completed) throw new Unavailable('Tirion did not finish the fix');
+          if (!reply.completed) throw new Unavailable(`Tirion did not finish the fix. ${reply.problem ?? ''}`);
           throw new Rejected('No file was changed');
         }
         // Whatever Tirion says about its own work, only the files on disk are judged from here on.
@@ -206,7 +206,7 @@ export async function runAutopilot(options: Options): Promise<Case[]> {
           const review = await options.tirion({ mode: 'ask', cwd: fresh, timeoutMinutes: 8, signal: options.signal, schema: reviewSchema, prompt: [
             'You are an independent reviewer who did not write this change. Read the surrounding code. Approve only if it fixes the root cause of the issue, adds no regression, has a meaningful test and contains nothing unrelated, unsafe or needlessly complex.',
             untrusted, `ISSUE ${report}`, `DIFF\n${diff}`].join('\n\n') });
-          if (!review.completed || !review.output) throw new Unavailable('Tirion did not finish the review');
+          if (!review.completed || !review.output) throw new Unavailable(`Tirion did not finish the review. ${review.problem ?? ''}`);
           if (review.output.approved !== true) throw new Rejected(`Review: ${plain(review.output.reason)} ${plain(JSON.stringify(review.output.problems ?? []), 3000)}`);
           proof.push('A separate Tirion review, which did not see the first conversation, approved it.');
           item.proof = proof;

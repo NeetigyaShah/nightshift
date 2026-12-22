@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+let f,s; const o=x=>{f=x;s=fs.readFileSync(f,'utf8')}, r=(a,b)=>{ if(!s.includes(a)) throw Error(a); s=s.replaceAll(a,()=>b); }, w=()=>fs.writeFileSync(f,s);
+o('src/autopilot-host.ts');
+r("output: string; timedOut: boolean };","output: string; timedOut: boolean; errors?: string };");
+r("let output = '', timedOut","let output = '', errors = '', timedOut");
+r("data => { if (options.merge) take(data); }","data => { if (options.merge) take(data); else errors = (errors + data.toString('utf8')).slice(-2000); }");
+r("resolve({ code: code ?? 1, output, timedOut });","resolve({ code: code ?? 1, output, timedOut, errors });");
+r(": 'Tirion stopped without a result' }","\n      : `Tirion stopped without a result. ${(result.errors ?? '').replace(/\\s+/g, ' ').slice(-300)}` }"); w();
+o('test/autopilot-live.test.ts'); r("JSON.stringify(requests.at(-1)?.messages.slice(-2)).slice(-3000)","JSON.stringify(requests.at(-1)?.messages.slice(-2) ?? 'no request').slice(-3000)"); w();
+o('.github/workflows/linux-setup.yml'); r("tests in the sandbox\n","tests in the sandbox\n        if: always()\n"); w();
