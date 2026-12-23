@@ -2,7 +2,31 @@
 
 NightCrew is an open-source project for the [WeMakeDevs Night Shift hackathon](https://www.wemakedevs.org/hackathons/nightshift). It turns routine maintenance signals into evidence-backed triage and reviewable fixes for repositories the operator owns or is explicitly authorized to use.
 
-## Quick start on a new machine
+## Start with one command
+
+Point NightCrew at a fork you own. It can create issues, labels, comments, branches and draft pull requests under your GitHub account. It never merges.
+
+**[Linux README: install, connect accounts and run your first issue](README-linux.md)** · [Tirion sign-in choices](README-linux.md#tirion-sign-in-options) · [Check status and restart](README-linux.md#4-watch-stop-and-continue)
+
+**Windows** (PowerShell, in this folder; it sets up Ubuntu in WSL when missing):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File start.ps1 OWNER/REPO
+```
+
+**Ubuntu 24.04 or WSL** (in the Linux home folder, not `/mnt`):
+
+```bash
+bash start.sh OWNER/REPO
+```
+
+Leave out `OWNER/REPO` to choose a fork on first launch. NightCrew asks for a fork-scoped GitHub token, Tirion sign-in, SonarQube Cloud settings and an issue import count. The Windows launcher runs the same [setup inside Ubuntu](README-linux.md#2-prepare-your-fork-and-accounts).
+
+**This is a live run.** The first import prompt defaults to 25 issues. `--issues 0` skips imports but still processes eligible existing issues. For installation without starting work, use `bash start.sh --tools-only` inside Ubuntu.
+
+The default run schedules work for six hours, two issues at a time. [Review the test and publication rules](README-linux.md#what-can-happen-to-an-issue) before starting: this launcher opens drafts before SonarQube passes and is separate from the stricter qualification workflow.
+
+## Isolated triage worker (labels only)
 
 Needs Ubuntu 24.04 or newer, or WSL2 Ubuntu with systemd. You also need a fine-grained GitHub token for **your fork only** and an HTTPS Chat Completions model with its key. Clone inside the Linux home folder, not under `/mnt`, then run one command:
 
